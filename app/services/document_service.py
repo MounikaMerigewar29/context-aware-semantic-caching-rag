@@ -1,15 +1,22 @@
-"""PDF validation, storage, and text extraction.
+"""PDF validation, storage, text extraction, and indexing.
 
 This module contains the PDF-processing logic. Receiving the multipart upload
 and converting errors into HTTP responses stays in ``app/routes/documents.py``.
+After a valid PDF is saved, its text is handed to the indexing service, which
+chunks and embeds it and stores it in SQLite and FAISS.
 """
 
+import logging
 from io import BytesIO
 from pathlib import Path
 from uuid import uuid4
 
 from pypdf import PdfReader
 from pypdf.errors import FileNotDecryptedError
+
+from app.services.indexing_service import IndexingError, index_document
+
+logger = logging.getLogger(__name__)
 
 # __file__ is C:\MP2\app\services\document_service.py.
 # parents[0] is services, parents[1] is app, and parents[2] is the project root.
@@ -61,8 +68,12 @@ def _get_display_filename(original_filename: str | None) -> str:
     return filename or "uploaded.pdf"
 
 
-def _extract_pdf_summary(pdf_bytes: bytes) -> tuple[int, int, str]:
-    """Extract text from every page and return (page count, char count, preview)."""
+def extract_pdf_pages(pdf_bytes: bytes) -> list[str]:
+    """Extract the text of every page in order.
+
+    Each list item is one page's text; pages without extractable text become
+    empty strings. Raises DocumentProcessingError for encrypted or corrupt PDFs.
+    """
     try:
         reader = PdfReader(BytesIO(pdf_bytes))
     except FileNotDecryptedError as exc:
@@ -85,6 +96,11 @@ def _extract_pdf_summary(pdf_bytes: bytes) -> tuple[int, int, str]:
     except Exception as exc:
         raise DocumentProcessingError(400, CORRUPTED_PDF_MESSAGE) from exc
 
+    return page_texts
+
+
+def _summarize_pages(page_texts: list[str]) -> tuple[int, int, str]:
+    """Return (page count, extracted character count, short preview)."""
     page_count = len(page_texts)
 
     # Count the characters extracted from each page. Synthetic separators added
@@ -129,10 +145,12 @@ def save_and_extract_pdf(
     original_filename: str | None,
     content_type: str | None,
 ) -> dict[str, str | int]:
-    """Validate a PDF, extract its text summary, and store it under a new UUID.
+    """Validate a PDF, store it under a new UUID, and index its text.
 
     Validation and text extraction happen before saving, so an invalid,
     corrupted, or password-protected file is not left in data/uploads.
+    If chunking or embedding the text for search fails afterwards, the saved
+    file is removed again so a failed upload leaves nothing behind.
     """
     display_filename = _get_display_filename(original_filename)
 
@@ -166,11 +184,36 @@ def save_and_extract_pdf(
         raise DocumentProcessingError(400, "The uploaded file is not a valid PDF.")
 
     # 6. Read every page and build the small summary returned to the client.
-    page_count, character_count, preview = _extract_pdf_summary(pdf_bytes)
+    page_texts = extract_pdf_pages(pdf_bytes)
+    page_count, character_count, preview = _summarize_pages(page_texts)
 
     # 7. Save the file under a server-generated ID, never the original filename.
     document_id = str(uuid4())
+    stored_filename = f"{document_id}.pdf"
     _save_pdf(document_id, pdf_bytes)
+
+    # 8. Chunk, embed, and store the text in SQLite and FAISS.
+    try:
+        index_document(
+            document_id=document_id,
+            original_filename=display_filename,
+            stored_filename=stored_filename,
+            page_count=page_count,
+            character_count=character_count,
+            page_texts=page_texts,
+        )
+    except IndexingError as exc:
+        logger.exception("Indexing failed for document %s", document_id)
+        # Indexing failed, so remove the PDF that was just saved. The indexing
+        # service has already rolled back any partial database changes.
+        try:
+            (UPLOAD_DIRECTORY / stored_filename).unlink(missing_ok=True)
+        except OSError:
+            logger.exception("Could not remove %s after indexing failed", stored_filename)
+        raise DocumentProcessingError(
+            500,
+            "The PDF could not be indexed for search. Please try again.",
+        ) from exc
 
     return {
         "document_id": document_id,

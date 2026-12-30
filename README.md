@@ -4,12 +4,13 @@ A RAG-based document question-answering system that reuses answers to
 semantically similar questions **only when the document chunks supporting those
 answers are still current**.
 
-> **Project status: Stage 2 (PDF upload and text extraction) is complete.**
-> The application can now save an uploaded PDF under a server-generated ID,
-> validate it, extract text from every page with pypdf, and return a short
-> summary. Embeddings, FAISS, SQLite, RAG, semantic caching, Gemini
-> integration, dependency tracking, invalidation, evaluation, and the frontend
-> are still planned.
+> **Project status: Stage 3 (document chunking and embeddings) is complete.**
+> The application validates an uploaded PDF, extracts its text with pypdf,
+> splits each page into overlapping chunks, creates embeddings with Sentence
+> Transformers, stores document and chunk metadata in SQLite, and adds the
+> chunk vectors to a FAISS index. RAG answer generation, semantic caching,
+> Gemini integration, dependency tracking, invalidation, evaluation, and the
+> frontend are still planned.
 
 ## 1. Problem
 
@@ -78,6 +79,18 @@ Stage 2: Client -> POST /documents/upload (multipart PDF)
                         -> extract text from every page with pypdf
                         -> save PDF as data/uploads/<document_id>.pdf
               <- 201 JSON summary (never the full extracted text)
+
+Stage 3: after a valid PDF is saved (still inside POST /documents/upload)
+              -> app/services/indexing_service.py
+                   -> app/services/chunking.py
+                        -> split each page into <= 800-character chunks
+                   -> app/services/embeddings.py
+                        -> Sentence Transformers (all-MiniLM-L6-v2), 384 dimensions
+                   -> app/database.py
+                        -> SQLite tables documents and chunks in data/app.db
+                   -> app/services/vector_store.py
+                        -> FAISS inner-product index in data/faiss.index
+              <- same 201 JSON summary as Stage 2
 ```
 
 ### Question-answering flow (planned)
@@ -117,31 +130,47 @@ User updates or deletes a document
 | PyPDF (`pypdf`) | PDF validation and text extraction | In use |
 | python-multipart | Parses multipart file uploads for FastAPI | In use |
 | pytest + httpx2 | Automated API tests through FastAPI's test client | In use |
-| Sentence Transformers | Text embeddings for chunks and questions | Planned |
-| FAISS | Similarity search over embeddings | Planned |
-| SQLite | Document metadata, chunks, cache entries, dependencies, logs | Planned |
+| Sentence Transformers (`sentence-transformers`) | Text embeddings for chunks and search queries | In use (Stage 3) |
+| FAISS (`faiss-cpu`) | Similarity search over chunk embeddings | In use (Stage 3) |
+| SQLite (Python `sqlite3`) | Document and chunk metadata; later cache entries, dependencies, logs | In use (Stage 3: documents and chunks) |
 | Gemini API | Answer generation | Planned |
 | HTML, CSS, JavaScript | Browser interface | Planned |
 
-Runtime dependencies are `fastapi`, `uvicorn[standard]`, `pypdf`, and
-`python-multipart`. Test-only dependencies are `pytest` and `httpx2`. The other
-technologies will be added when the stage that needs them is implemented.
+Runtime dependencies are `fastapi`, `uvicorn[standard]`, `pypdf`,
+`python-multipart`, `sentence-transformers` (which installs PyTorch, NumPy, and
+other packages it needs), and `faiss-cpu`. Test-only dependencies are `pytest`
+and `httpx2`. The remaining technologies will be added when the stage that
+needs them is implemented.
 
-## 5. Current folder structure (Stage 2)
+## 5. Current folder structure (Stage 3)
 
 ```text
 MP2/
 ├── app/
 │   ├── __init__.py                 # Marks app/ as a Python package
 │   ├── main.py                     # FastAPI app, router registration, GET /health
+│   ├── config.py                   # Shared project and data directory paths
+│   ├── database.py                 # SQLite setup and document/chunk queries
 │   ├── routes/
 │   │   ├── __init__.py             # Marks routes/ as a Python package
 │   │   └── documents.py            # POST /documents/upload and upload reading
 │   └── services/
 │       ├── __init__.py             # Marks services/ as a Python package
-│       └── document_service.py     # PDF validation, extraction, UUID storage
+│       ├── document_service.py     # PDF validation, extraction, UUID storage, indexing call
+│       ├── chunking.py             # Page-aware text splitting and chunk metadata
+│       ├── embeddings.py           # Sentence Transformer model wrapper
+│       ├── indexing_service.py     # Indexes uploads and searches similar chunks
+│       └── vector_store.py         # FAISS index persistence and search
 ├── tests/
-│   └── test_document_upload.py     # API tests for success and error cases
+│   ├── __init__.py                 # Marks tests/ as a Python package
+│   ├── conftest.py                 # Isolates uploads, SQLite, and FAISS for every test
+│   ├── helpers.py                  # Test PDF builder and small helpers
+│   ├── test_chunking.py            # Chunk size, overlap, page numbers, hashes
+│   ├── test_database.py            # SQLite save, lookup, rollback, cascade delete
+│   ├── test_document_upload.py     # Stage 2 API tests for success and error cases
+│   ├── test_embeddings_and_similarity.py  # Real model and semantic search tests
+│   ├── test_indexing.py            # Upload -> chunks -> SQLite -> FAISS wiring
+│   └── test_vector_store.py        # FAISS add, search, persistence, errors
 ├── .vscode/
 │   └── settings.json               # Local VS Code interpreter settings (ignored by Git)
 ├── .env.example                    # Placeholder configuration names (not loaded yet)
@@ -151,11 +180,14 @@ MP2/
 └── requirements.txt                # Runtime and test dependencies
 ```
 
-`data/uploads/` is created automatically on the first valid upload and is
-ignored by Git. `.venv/`, `__pycache__/`, and `.pytest_cache/` are local
-development artifacts and are not part of the source tree.
+At runtime the application creates `data/uploads/`, `data/app.db`, and
+`data/faiss.index`. All of `data/` is ignored by Git. The test suite redirects
+those three paths to a temporary folder, so running tests never modifies the
+real uploads, database, or index. `.venv/`, `__pycache__/`, and
+`.pytest_cache/` are local development artifacts and are not part of the
+source tree.
 
-## 6. Upload API (Stage 2)
+## 6. Upload API (Stage 2, extended by Stage 3)
 
 ### `POST /documents/upload`
 
@@ -177,7 +209,9 @@ The example values are illustrative; the actual values depend on the PDF.
 `extracted_character_count` is the sum of characters returned by pypdf for each
 page (synthetic page separators are not counted). The preview collapses
 whitespace and is limited to 300 characters. The complete extracted text is
-not returned and is not stored yet; later stages will chunk and persist it.
+not returned by the API. Since Stage 3 it is split into chunks stored in
+SQLite, and each chunk's embedding is stored in the FAISS index; the response
+format itself is unchanged from Stage 2.
 
 ### Storage rule
 
@@ -190,6 +224,10 @@ not returned and is not stored yet; later stages will chunk and persist it.
   rejected files are not left in `data/uploads/`.
 - The 10 MB limit is checked by the route while it reads the upload in 1 MB
   chunks, and again by the service before extraction.
+- After a valid PDF is saved, its text is chunked, embedded, and indexed
+  (section 7). If embedding or indexing fails, the request returns `500`, any
+  SQLite rows are rolled back, and the saved PDF is removed again, so the
+  request leaves no partial document behind.
 
 ### Error responses
 
@@ -204,44 +242,131 @@ not returned and is not stored yet; later stages will chunk and persist it.
 | Password-protected PDF | 400 | `Password-protected PDFs are not supported. Please upload an unlocked PDF.` |
 | Corrupted/unreadable PDF | 400 | `The PDF is corrupted or its text could not be extracted.` |
 | Server cannot write the file | 500 | `The PDF could not be saved on the server. Please try again.` |
+| Chunking, embedding, or storing the text fails | 500 | `The PDF could not be indexed for search. Please try again.` |
 
 A missing or generic (`application/octet-stream`) media type is allowed because
 the `.pdf` extension and actual PDF bytes are still checked. PDFs containing
 only scanned images are not OCR-processed; pypdf returns no text for them, so
 they produce `page_count` with zero extracted characters and an empty preview.
+They are still saved and recorded in SQLite, but they produce zero chunks and
+add nothing to the FAISS index.
 
-## 7. Planned folder structure (later stages)
+## 7. Stage 3: chunking, embeddings, SQLite, and FAISS
 
-Folders and files will be added only when the stage that needs them is
-implemented.
+This stage prepares uploaded documents for semantic retrieval. It has no new
+HTTP endpoint yet: indexing runs automatically after a PDF passes the Stage 2
+validation, and the retrieval function is ready for Stage 4 to call.
+
+### 7.1 Text chunking (`app/services/chunking.py`)
+
+- Each page is split separately, so a chunk never mixes text from two pages
+  and its `page_number` (1-based) is exact for source references.
+- Whitespace is normalized before splitting. A chunk has at most **800
+  characters** (`CHUNK_SIZE`), and consecutive chunks overlap by about **120
+  characters** (`CHUNK_OVERLAP`) so a sentence at a boundary is not lost.
+- Cuts prefer a sentence end, then a space, and only fall back to a hard cut
+  when a "word" is longer than the whole window.
+- Every chunk records: `document_id`, `chunk_index` (0-based across the whole
+  document), `page_number`, `text`, `character_count`, and `content_hash`
+  (SHA-256 of the chunk text). The hash identifies the exact chunk content and
+  will be used for change detection in Stage 7.
+- A page with no extractable text produces no chunks.
+
+### 7.2 Embeddings (`app/services/embeddings.py`)
+
+- Model: `sentence-transformers/all-MiniLM-L6-v2`, which returns
+  **384-dimensional** vectors.
+- Chunks and search queries use the same model and are L2-normalized, so the
+  cosine similarity of two vectors equals their inner product.
+- The model is loaded once on first use. That first use downloads the model
+  (about 90 MB) to the local Hugging Face cache and needs an internet
+  connection; later runs use the cached copy.
+
+### 7.3 SQLite storage (`app/database.py`, file `data/app.db`)
+
+Two tables are created automatically:
 
 ```text
-MP2/
-├── app/
-│   ├── main.py
-│   ├── config.py               # Load settings from environment variables
-│   ├── database.py             # SQLite connection and table setup
-│   ├── schemas.py              # Shared request/response data models
-│   ├── routes/
-│   │   ├── documents.py        # Existing upload route; later update/delete routes
-│   │   └── questions.py        # Ask questions
-│   └── services/
-│       ├── document_service.py # Existing PDF processing; later chunking support
-│       ├── embeddings.py       # Sentence Transformer model wrapper
-│       ├── vector_store.py     # FAISS index over current chunks
-│       ├── rag.py              # Retrieval and Gemini answer generation
-│       ├── semantic_cache.py   # Cache lookup, validation, and storage
-│       └── invalidation.py     # Find affected cache entries and invalidate them
-├── frontend/
-│   ├── index.html
-│   ├── styles.css
-│   └── app.js
-├── data/                       # Created at runtime; excluded from Git
-│   ├── uploads/
-│   └── app.db
-├── .env                        # Local secrets; copy from .env.example
-└── requirements.txt
+documents
+  document_id (primary key), original_filename, stored_filename,
+  page_count, character_count, uploaded_at
+
+chunks
+  id (primary key, auto-increment), document_id (foreign key -> documents),
+  chunk_index, page_number, text, character_count, content_hash
 ```
+
+One document has many chunks. A unique constraint on
+`(document_id, chunk_index)` prevents duplicate chunk positions, and deleting a
+document row deletes its chunks through `ON DELETE CASCADE`.
+
+### 7.4 FAISS index (`app/services/vector_store.py`, file `data/faiss.index`)
+
+- The index is `faiss.IndexIDMap(faiss.IndexFlatIP(384))`: inner-product
+  search over unit-length vectors, i.e. cosine similarity.
+- Each vector is stored under its SQLite chunk `id` (`add_with_ids`), so a
+  FAISS search result directly identifies the chunk row to read from SQLite.
+- The index file is rewritten through a temporary file and `os.replace`, so an
+  interrupted write cannot corrupt the existing index.
+- If adding vectors to FAISS fails after the SQLite rows were inserted, the
+  document row is deleted (its chunks cascade) and `document_service.py`
+  removes the saved PDF, keeping SQLite, FAISS, and `data/uploads/` consistent.
+- The index is read from disk for each operation. This keeps the code simple
+  and always reflects the current file; for this project's data size the cost
+  is negligible.
+- Run the server as a single process (the default `python -m uvicorn
+  app.main:app`). The lock in `vector_store.py` protects threads inside one
+  process; several worker processes writing the same SQLite and FAISS files
+  are outside the scope of this stage.
+
+### 7.5 Testing semantic similarity
+
+Automated tests with the real model:
+
+```powershell
+python -m pytest tests/test_embeddings_and_similarity.py -v
+```
+
+`app/services/indexing_service.search_similar_chunks(query, top_k)` returns the
+closest chunks with their text, page number, document ID, original filename,
+content hash, and cosine similarity score. After uploading a PDF through
+Swagger UI or the command line, you can call it directly from PowerShell:
+
+```powershell
+@'
+from app.services.indexing_service import search_similar_chunks
+
+results = search_similar_chunks(
+    "How many days of medical leave are allowed?", top_k=3
+)
+for result in results:
+    print(
+        f"{result['similarity_score']:.3f}  "
+        f"{result['original_filename']}  page {result['page_number']}"
+    )
+    print("   ", result["text"][:120], "...")
+'@ | python -
+```
+
+Documents uploaded before Stage 3 (PDFs already sitting in `data/uploads/`)
+are not imported into SQLite or FAISS automatically; upload them again to
+index them.
+
+### 7.6 Planned later modules
+
+Folders and files will be added only when the stage that needs them is
+implemented:
+
+```text
+app/routes/questions.py        # Stage 4: ask questions
+app/services/rag.py            # Stage 4: retrieval and Gemini answer generation
+app/services/semantic_cache.py # Stages 5-7: cache lookup, validation, storage
+app/services/invalidation.py   # Stage 7: find and invalidate affected cache entries
+frontend/                      # Stage 9: index.html, styles.css, app.js
+```
+
+The cache tables, document update/delete routes, evaluation scripts, and
+frontend are not part of the current stage.
 
 ## 8. Setup on Windows
 
@@ -279,11 +404,20 @@ Direct dependencies are pinned to versions verified in this workspace
 
 - FastAPI 0.169.1 and Uvicorn 0.58.0
 - pypdf 7.4.2 and python-multipart 0.0.37
+- sentence-transformers 6.3.0, faiss-cpu 1.16.1, and numpy 2.6.0 (Stage 3)
 - pytest 9.2.0 and httpx2 2.18.2 (tests only)
+
+`sentence-transformers` downloads PyTorch and several supporting packages, so
+the install can take several minutes and needs a few gigabytes of disk space.
+The first upload or test run also downloads the embedding model (about 90 MB)
+into the Hugging Face cache; after that the model is loaded from the local
+cache.
 
 ### 8.3 Optional: create a local `.env`
 
-The application does not read `.env` yet, so this step is not required:
+The application still does not read `.env` automatically; Stage 3 uses the
+same fixed paths and model name as `.env.example`. Creating `.env` is not
+required:
 
 ```powershell
 Copy-Item .env.example .env
@@ -322,6 +456,10 @@ clean run, and for demonstrations or interviews, use the command without
 python -m pytest -v
 ```
 
+The semantic similarity tests use the real Sentence Transformer model. If it
+is not in the local Hugging Face cache yet, the first run downloads it; allow
+a few minutes for that first run.
+
 ## 9. Test PDF upload through Swagger UI
 
 1. Start the server with `python -m uvicorn app.main:app`.
@@ -331,8 +469,12 @@ python -m pytest -v
 5. Under `file`, click **Choose File** and select a PDF from your computer.
 6. Click **Execute**.
 7. A successful request shows `201` and a JSON body like the example in
-   section 6.
+   section 6. The first upload after starting the server also loads PyTorch and
+   the embedding model, which can take 10-20 seconds on a laptop CPU; later
+   uploads in the same server process are much faster.
 8. Check `C:\MP2\data\uploads\` for a file named `<document_id>.pdf`.
+9. Check that `C:\MP2\data\app.db` and `C:\MP2\data\faiss.index` now exist.
+   The uploaded document's chunks and their embeddings are stored there.
 
 The same request can be sent from PowerShell with `curl.exe` (replace the path
 with a real PDF):
@@ -366,17 +508,30 @@ Expected response:
 
 ## 11. Automated tests
 
-`tests/test_document_upload.py` uses FastAPI's test client and redirects uploads
-to a temporary directory, so tests do not leave files in `data/uploads/`.
-The tests cover:
+`tests/conftest.py` redirects `data/uploads/`, `data/app.db`, and
+`data/faiss.index` to a temporary folder for every test, so the real `data/`
+folder is never touched. The suite currently has **51 tests** and covers:
 
-- Existing `GET /health`.
-- Valid multi-page PDF: extraction from every page, character count, preview
-  length, and saved bytes.
-- UUID-based storage and cleanup of path components in the original filename.
-- Non-PDF text file, `.pdf` file with non-PDF content, and wrong media type.
-- Empty PDF, corrupted PDF, password-protected PDF, oversized PDF, and missing
-  file field.
+- `test_document_upload.py` (Stage 2): `GET /health`; valid multi-page PDF
+  extraction, character count, preview, and saved bytes; UUID-based storage and
+  cleaned original filenames; non-PDF text, fake PDF content, wrong media type,
+  empty, corrupted, password-protected, oversized, and missing file field.
+- `test_chunking.py` (Stage 3): normalization, invalid settings, chunk size
+  limit, overlap between neighbouring chunks, sentence-boundary cuts, hard-cut
+  fallback, page numbers, sequential chunk indexes, and content hashes.
+- `test_database.py` (Stage 3): saving and reading documents/chunks, joined
+  chunk lookups, duplicate-ID rollback, and cascade deletion.
+- `test_vector_store.py` (Stage 3): adding and searching vectors in FAISS,
+  ordering by similarity, appending to a saved index, dimension mismatch
+  errors, and invalid input handling.
+- `test_indexing.py` (Stage 3): the upload route chunks, embeds, and stores a
+  PDF in both SQLite and FAISS; long pages produce multiple chunks; blank PDFs
+  are recorded without chunks; multiple documents share one index; embedding
+  or FAISS failures return `500`, roll back SQLite, and remove the PDF.
+- `test_embeddings_and_similarity.py` (Stage 3): the real model produces
+  384-dimensional normalized vectors; related sentences score higher than
+  unrelated ones; paraphrased policy questions retrieve the correct page from
+  a three-page PDF.
 
 ## 12. Evaluation plan
 
@@ -434,3 +589,18 @@ If auto-reload is needed during development, watch only the application code:
 ```powershell
 python -m uvicorn app.main:app --reload --reload-dir app
 ```
+
+### The first upload is slow or returns "The PDF could not be indexed for search"
+
+The first chunk embedding call downloads `sentence-transformers/all-MiniLM-L6-v2`
+(about 90 MB) from Hugging Face and loads PyTorch. On a slow connection or
+without internet access this step can fail. Check your connection and try the
+upload again; the model stays in the local cache after the first successful
+download. Failed indexing requests return `500`, remove the saved PDF, and
+leave no partial database rows behind.
+
+### `ImportError` or `ModuleNotFoundError` for `faiss` or `sentence_transformers`
+
+Run the install command from section 8.2 using the project's virtual
+environment, then confirm that VS Code / Pylance uses
+`C:\MP2\.venv\Scripts\python.exe` (see the Pylance section above).
