@@ -1,0 +1,181 @@
+"""PDF validation, storage, and text extraction.
+
+This module contains the PDF-processing logic. Receiving the multipart upload
+and converting errors into HTTP responses stays in ``app/routes/documents.py``.
+"""
+
+from io import BytesIO
+from pathlib import Path
+from uuid import uuid4
+
+from pypdf import PdfReader
+from pypdf.errors import FileNotDecryptedError
+
+# __file__ is C:\MP2\app\services\document_service.py.
+# parents[0] is services, parents[1] is app, and parents[2] is the project root.
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+UPLOAD_DIRECTORY = PROJECT_ROOT / "data" / "uploads"
+
+MAX_UPLOAD_SIZE_MB = 10
+MAX_UPLOAD_SIZE_BYTES = MAX_UPLOAD_SIZE_MB * 1024 * 1024
+TEXT_PREVIEW_LENGTH = 300
+
+PDF_SIGNATURE = b"%PDF-"
+
+# Some clients send "application/octet-stream" for any binary file. In that
+# case, the .pdf extension and the actual PDF bytes are still checked.
+ALLOWED_CONTENT_TYPES = {
+    "application/pdf",
+    "application/x-pdf",
+    "application/octet-stream",
+}
+
+PASSWORD_PROTECTED_MESSAGE = (
+    "Password-protected PDFs are not supported. Please upload an unlocked PDF."
+)
+CORRUPTED_PDF_MESSAGE = "The PDF is corrupted or its text could not be extracted."
+
+
+class DocumentProcessingError(Exception):
+    """A document problem with an HTTP status code and a client-safe message."""
+
+    def __init__(self, status_code: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
+def _get_display_filename(original_filename: str | None) -> str:
+    """Return a filename for display only, without any folder components.
+
+    The original filename is never used to build a storage path. This cleanup
+    only prevents a client-supplied path such as ``../../notes.pdf`` from being
+    echoed back or treated as a path in later code.
+    """
+    if not original_filename:
+        return "uploaded.pdf"
+
+    # Treat both slash styles as separators, even if the server runs on another OS.
+    normalized_name = original_filename.replace("\\", "/").strip()
+    filename = normalized_name.rsplit("/", 1)[-1].strip()
+    return filename or "uploaded.pdf"
+
+
+def _extract_pdf_summary(pdf_bytes: bytes) -> tuple[int, int, str]:
+    """Extract text from every page and return (page count, char count, preview)."""
+    try:
+        reader = PdfReader(BytesIO(pdf_bytes))
+    except FileNotDecryptedError as exc:
+        raise DocumentProcessingError(400, PASSWORD_PROTECTED_MESSAGE) from exc
+    except Exception as exc:
+        # pypdf can raise several low-level error types for malformed files.
+        # Any failure while opening the PDF means the file cannot be processed.
+        raise DocumentProcessingError(400, CORRUPTED_PDF_MESSAGE) from exc
+
+    # Check encryption before reading pages. Accessing pages in an encrypted
+    # PDF without decrypting it first raises an error in pypdf.
+    if reader.is_encrypted:
+        raise DocumentProcessingError(400, PASSWORD_PROTECTED_MESSAGE)
+
+    try:
+        page_texts = []
+        for page in reader.pages:
+            # extract_text() returns None for a page with no extractable text.
+            page_texts.append(page.extract_text() or "")
+    except Exception as exc:
+        raise DocumentProcessingError(400, CORRUPTED_PDF_MESSAGE) from exc
+
+    page_count = len(page_texts)
+
+    # Count the characters extracted from each page. Synthetic separators added
+    # below for the preview are not counted as extracted characters.
+    character_count = sum(len(text) for text in page_texts)
+
+    # The preview collapses whitespace so it is short and easy to read.
+    combined_text = "\n".join(page_texts)
+    preview = " ".join(combined_text.split())[:TEXT_PREVIEW_LENGTH]
+
+    return page_count, character_count, preview
+
+
+def _save_pdf(document_id: str, pdf_bytes: bytes) -> None:
+    """Write a PDF to data/uploads using only the generated document ID."""
+    destination = UPLOAD_DIRECTORY / f"{document_id}.pdf"
+    file_created = False
+
+    try:
+        UPLOAD_DIRECTORY.mkdir(parents=True, exist_ok=True)
+
+        # "xb" creates a new file and fails if it already exists, so an
+        # existing upload can never be overwritten by mistake.
+        with destination.open("xb") as output_file:
+            file_created = True
+            output_file.write(pdf_bytes)
+    except OSError as exc:
+        # Remove a partially written file, but only if this call created it.
+        if file_created:
+            try:
+                destination.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise DocumentProcessingError(
+            500,
+            "The PDF could not be saved on the server. Please try again.",
+        ) from exc
+
+
+def save_and_extract_pdf(
+    pdf_bytes: bytes,
+    original_filename: str | None,
+    content_type: str | None,
+) -> dict[str, str | int]:
+    """Validate a PDF, extract its text summary, and store it under a new UUID.
+
+    Validation and text extraction happen before saving, so an invalid,
+    corrupted, or password-protected file is not left in data/uploads.
+    """
+    display_filename = _get_display_filename(original_filename)
+
+    # 1. Check the filename extension.
+    if Path(display_filename).suffix.lower() != ".pdf":
+        raise DocumentProcessingError(415, "Only PDF files (.pdf) are accepted.")
+
+    # 2. Check the media type declared by the client. A missing type is allowed
+    #    because the PDF signature check below is the reliable test.
+    media_type = (content_type or "").split(";", 1)[0].strip().lower()
+    if media_type and media_type not in ALLOWED_CONTENT_TYPES:
+        raise DocumentProcessingError(
+            415,
+            "Unsupported file type. Please upload a PDF file.",
+        )
+
+    # 3. Reject an empty file.
+    if not pdf_bytes:
+        raise DocumentProcessingError(400, "The uploaded file is empty.")
+
+    # 4. Enforce the size limit here as well as while the route reads the upload.
+    #    This keeps the service safe if it is called from somewhere else later.
+    if len(pdf_bytes) > MAX_UPLOAD_SIZE_BYTES:
+        raise DocumentProcessingError(
+            413,
+            f"The uploaded PDF is too large. The maximum allowed size is {MAX_UPLOAD_SIZE_MB} MB.",
+        )
+
+    # 5. Check the file signature ("magic bytes"), not just the file extension.
+    if not pdf_bytes.startswith(PDF_SIGNATURE):
+        raise DocumentProcessingError(400, "The uploaded file is not a valid PDF.")
+
+    # 6. Read every page and build the small summary returned to the client.
+    page_count, character_count, preview = _extract_pdf_summary(pdf_bytes)
+
+    # 7. Save the file under a server-generated ID, never the original filename.
+    document_id = str(uuid4())
+    _save_pdf(document_id, pdf_bytes)
+
+    return {
+        "document_id": document_id,
+        "original_filename": display_filename,
+        "page_count": page_count,
+        "extracted_character_count": character_count,
+        "extracted_text_preview": preview,
+    }
