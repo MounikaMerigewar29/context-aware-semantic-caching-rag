@@ -134,11 +134,7 @@ def test_ask_returns_grounded_answer_and_source_references(
     assert "The library issues three books for 14 days" in prompt
 
 
-def test_ask_respects_top_k_and_deduplicates_identical_chunks(
-    client, fake_embedder, fake_gemini
-):
-    # Upload the same PDF twice, as happened in Stage 3 testing.
-    assert upload_pdf(client, "college_policy.pdf", POLICY_PAGES).status_code == 201
+def test_ask_respects_top_k(client, fake_embedder, fake_gemini):
     assert upload_pdf(client, "college_policy.pdf", POLICY_PAGES).status_code == 201
 
     response = client.post(
@@ -151,12 +147,10 @@ def test_ask_respects_top_k_and_deduplicates_identical_chunks(
 
     assert response.status_code == 200
     data = response.json()
-    # The two uploads have identical chunks, so each unique chunk is sent once.
+    # All three chunks are retrieved, capped at the three chunks available.
     assert len(data["sources"]) == 3
     assert [source["source_number"] for source in data["sources"]] == [1, 2, 3]
     assert len(fake_gemini) == 1
-    assert "[Source 3]" in fake_gemini[0]["prompt"]
-    assert "[Source 4]" not in fake_gemini[0]["prompt"]
 
     one_source = client.post(
         "/questions/ask",
@@ -169,6 +163,51 @@ def test_ask_respects_top_k_and_deduplicates_identical_chunks(
     assert one_source.json()["cache_hit"] is False
     assert len(one_source.json()["sources"]) == 1
     assert one_source.json()["sources"][0]["page_number"] == 1
+
+
+def test_retrieve_chunks_removes_duplicate_chunk_content(monkeypatch):
+    duplicate_results = [
+        {
+            "chunk_id": 1,
+            "document_id": "doc-1",
+            "original_filename": "policy.pdf",
+            "chunk_index": 0,
+            "page_number": 1,
+            "text": "Same chunk text.",
+            "content_hash": "same-hash",
+            "similarity_score": 0.9,
+        },
+        {
+            "chunk_id": 2,
+            "document_id": "doc-2",
+            "original_filename": "policy-copy.pdf",
+            "chunk_index": 0,
+            "page_number": 1,
+            "text": "Same chunk text.",
+            "content_hash": "same-hash",
+            "similarity_score": 0.8,
+        },
+        {
+            "chunk_id": 3,
+            "document_id": "doc-1",
+            "original_filename": "policy.pdf",
+            "chunk_index": 1,
+            "page_number": 2,
+            "text": "Different chunk text.",
+            "content_hash": "other-hash",
+            "similarity_score": 0.7,
+        },
+    ]
+
+    monkeypatch.setattr(
+        indexing_service,
+        "search_similar_chunks",
+        lambda query, top_k: duplicate_results,
+    )
+
+    results = rag._retrieve_chunks("attendance question", top_k=5)
+
+    assert [result["chunk_id"] for result in results] == [1, 3]
 
 
 def test_ask_without_indexed_documents_returns_message_without_gemini(

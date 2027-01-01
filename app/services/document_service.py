@@ -6,6 +6,7 @@ After a valid PDF is saved, its text is handed to the indexing service, which
 chunks and embeds it and stores it in SQLite and FAISS.
 """
 
+import hashlib
 import logging
 from io import BytesIO
 from pathlib import Path
@@ -14,6 +15,7 @@ from uuid import uuid4
 from pypdf import PdfReader
 from pypdf.errors import FileNotDecryptedError
 
+from app import database
 from app.services.indexing_service import IndexingError, index_document
 
 logger = logging.getLogger(__name__)
@@ -41,6 +43,9 @@ PASSWORD_PROTECTED_MESSAGE = (
     "Password-protected PDFs are not supported. Please upload an unlocked PDF."
 )
 CORRUPTED_PDF_MESSAGE = "The PDF is corrupted or its text could not be extracted."
+DUPLICATE_PDF_MESSAGE = (
+    "This PDF has already been uploaded. Duplicate documents are not allowed."
+)
 
 
 class DocumentProcessingError(Exception):
@@ -114,6 +119,29 @@ def _summarize_pages(page_texts: list[str]) -> tuple[int, int, str]:
     return page_count, character_count, preview
 
 
+def _backfill_missing_document_hashes() -> None:
+    """Record hashes for documents uploaded before duplicate checks existed."""
+    try:
+        missing_documents = database.list_documents_without_file_hash()
+    except Exception:
+        logger.exception("Could not list documents without a file hash")
+        return
+
+    for document in missing_documents:
+        stored_path = UPLOAD_DIRECTORY / document["stored_filename"]
+        if not stored_path.is_file():
+            continue
+
+        try:
+            file_hash = hashlib.sha256(stored_path.read_bytes()).hexdigest()
+            database.set_document_file_hash(document["document_id"], file_hash)
+        except Exception:
+            logger.exception(
+                "Could not backfill file hash for document %s",
+                document["document_id"],
+            )
+
+
 def _save_pdf(document_id: str, pdf_bytes: bytes) -> None:
     """Write a PDF to data/uploads using only the generated document ID."""
     destination = UPLOAD_DIRECTORY / f"{document_id}.pdf"
@@ -183,16 +211,35 @@ def save_and_extract_pdf(
     if not pdf_bytes.startswith(PDF_SIGNATURE):
         raise DocumentProcessingError(400, "The uploaded file is not a valid PDF.")
 
-    # 6. Read every page and build the small summary returned to the client.
+    # 6. Reject a PDF whose exact bytes were already uploaded and indexed.
+    file_hash = hashlib.sha256(pdf_bytes).hexdigest()
+    try:
+        existing_document = None
+        # Do not create the database just to check for duplicates on the very
+        # first upload; it is created later when the document is indexed.
+        if database.DATABASE_PATH.exists():
+            _backfill_missing_document_hashes()
+            existing_document = database.get_document_by_file_hash(file_hash)
+    except Exception as exc:
+        logger.exception("Duplicate document check failed")
+        raise DocumentProcessingError(
+            500,
+            "The PDF could not be checked for duplicates. Please try again.",
+        ) from exc
+
+    if existing_document is not None:
+        raise DocumentProcessingError(409, DUPLICATE_PDF_MESSAGE)
+
+    # 7. Read every page and build the small summary returned to the client.
     page_texts = extract_pdf_pages(pdf_bytes)
     page_count, character_count, preview = _summarize_pages(page_texts)
 
-    # 7. Save the file under a server-generated ID, never the original filename.
+    # 8. Save the file under a server-generated ID, never the original filename.
     document_id = str(uuid4())
     stored_filename = f"{document_id}.pdf"
     _save_pdf(document_id, pdf_bytes)
 
-    # 8. Chunk, embed, and store the text in SQLite and FAISS.
+    # 9. Chunk, embed, and store the text in SQLite and FAISS.
     try:
         index_document(
             document_id=document_id,
@@ -201,6 +248,7 @@ def save_and_extract_pdf(
             page_count=page_count,
             character_count=character_count,
             page_texts=page_texts,
+            file_hash=file_hash,
         )
     except IndexingError as exc:
         logger.exception("Indexing failed for document %s", document_id)

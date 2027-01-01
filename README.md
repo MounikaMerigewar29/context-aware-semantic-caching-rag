@@ -10,9 +10,9 @@ answers are still current**.
 > Transformers, stores document and chunk metadata in SQLite, adds the chunk
 > vectors to a FAISS index, and answers questions by retrieving relevant chunks
 > and sending them to Gemini with source references. Repeated identical
-> questions are now served from an exact-match SQLite cache. Semantic caching,
-> dependency tracking, invalidation, evaluation, and the frontend are still
-> planned.
+> questions are now served from an exact-match SQLite cache, and duplicate PDF
+> uploads are rejected by content hash. Semantic caching, dependency tracking,
+> invalidation, evaluation, and the frontend are still planned.
 
 ## 1. Problem
 
@@ -218,7 +218,7 @@ real uploads, database, or index. `.venv/`, `__pycache__/`, and
 `.pytest_cache/` are local development artifacts and are not part of the
 source tree.
 
-## 6. Upload API (Stage 2, extended by Stage 3)
+## 6. Upload API (Stage 2, extended by Stages 3-5)
 
 ### `POST /documents/upload`
 
@@ -253,6 +253,14 @@ format itself is unchanged from Stage 2.
   `original_filename` response field. It is never used as a filesystem path.
 - A file is saved only after validation and text extraction succeed, so
   rejected files are not left in `data/uploads/`.
+- Duplicate detection uses the **SHA-256 hash of the PDF bytes**, not the
+  filename. Uploading the same PDF again — even renamed — returns `409 Conflict`
+  before saving, indexing, or calling the embedding model.
+- Documents saved before duplicate detection existed have their hash filled in
+  from the stored PDF file the next time an upload is checked, so they also
+  block duplicates. Existing duplicate rows from earlier uploads are left
+  untouched until the Stage 7 delete feature is added.
+- The same filename with different PDF content is allowed.
 - The 10 MB limit is checked by the route while it reads the upload in 1 MB
   chunks, and again by the service before extraction.
 - After a valid PDF is saved, its text is chunked, embedded, and indexed
@@ -272,6 +280,8 @@ format itself is unchanged from Stage 2.
 | Missing `%PDF-` signature | 400 | `The uploaded file is not a valid PDF.` |
 | Password-protected PDF | 400 | `Password-protected PDFs are not supported. Please upload an unlocked PDF.` |
 | Corrupted/unreadable PDF | 400 | `The PDF is corrupted or its text could not be extracted.` |
+| PDF bytes match an already indexed document | 409 | `This PDF has already been uploaded. Duplicate documents are not allowed.` |
+| Duplicate check cannot read/query the database | 500 | `The PDF could not be checked for duplicates. Please try again.` |
 | Server cannot write the file | 500 | `The PDF could not be saved on the server. Please try again.` |
 | Chunking, embedding, or storing the text fails | 500 | `The PDF could not be indexed for search. Please try again.` |
 
@@ -320,7 +330,7 @@ Two tables are created automatically:
 ```text
 documents
   document_id (primary key), original_filename, stored_filename,
-  page_count, character_count, uploaded_at
+  page_count, character_count, uploaded_at, file_hash (SHA-256 of the PDF bytes)
 
 chunks
   id (primary key, auto-increment), document_id (foreign key -> documents),
@@ -329,7 +339,9 @@ chunks
 
 One document has many chunks. A unique constraint on
 `(document_id, chunk_index)` prevents duplicate chunk positions, and deleting a
-document row deletes its chunks through `ON DELETE CASCADE`.
+document row deletes its chunks through `ON DELETE CASCADE`. Older databases
+automatically get the `file_hash` column and a lookup index without losing
+existing rows or files.
 
 ### 7.4 FAISS index (`app/services/vector_store.py`, file `data/faiss.index`)
 
@@ -735,17 +747,20 @@ Expected response:
 
 `tests/conftest.py` redirects `data/uploads/`, `data/app.db`, and
 `data/faiss.index` to a temporary folder for every test, so the real `data/`
-folder is never touched. The suite currently has **68 tests** and covers:
+folder is never touched. The suite currently has **74 tests** and covers:
 
-- `test_document_upload.py` (Stage 2): `GET /health`; valid multi-page PDF
-  extraction, character count, preview, and saved bytes; UUID-based storage and
-  cleaned original filenames; non-PDF text, fake PDF content, wrong media type,
-  empty, corrupted, password-protected, oversized, and missing file field.
+- `test_document_upload.py` (Stages 2 and 5): `GET /health`; valid multi-page
+  PDF extraction, character count, preview, and saved bytes; UUID-based storage
+  and cleaned original filenames; non-PDF text, fake PDF content, wrong media
+  type, empty, corrupted, password-protected, oversized, and missing file
+  field; duplicate PDF rejection (including renamed copies), same-name
+  different-content uploads, and hash backfill for older documents.
 - `test_chunking.py` (Stage 3): normalization, invalid settings, chunk size
   limit, overlap between neighbouring chunks, sentence-boundary cuts, hard-cut
   fallback, page numbers, sequential chunk indexes, and content hashes.
-- `test_database.py` (Stage 3): saving and reading documents/chunks, joined
-  chunk lookups, duplicate-ID rollback, and cascade deletion.
+- `test_database.py` (Stages 3 and 5): saving and reading documents/chunks,
+  joined chunk lookups, duplicate-ID rollback, cascade deletion, file-hash
+  lookup/backfill, and automatic `file_hash` column migration.
 - `test_vector_store.py` (Stage 3): adding and searching vectors in FAISS,
   ordering by similarity, appending to a saved index, dimension mismatch
   errors, and invalid input handling.
@@ -826,6 +841,14 @@ If auto-reload is needed during development, watch only the application code:
 ```powershell
 python -m uvicorn app.main:app --reload --reload-dir app
 ```
+
+### Uploading a PDF returns `409` "This PDF has already been uploaded"
+
+The PDF's exact bytes match a document already indexed in `data/app.db`.
+Renaming the file does not bypass this check; upload a different document.
+Documents uploaded before duplicate detection existed are hashed automatically
+from their stored file. Earlier duplicate uploads that are already in the
+database are not deleted automatically.
 
 ### The first upload is slow or returns "The PDF could not be indexed for search"
 

@@ -28,6 +28,7 @@ def make_document(document_id: str = "doc-1") -> dict[str, str | int]:
         "page_count": 2,
         "character_count": 80,
         "uploaded_at": "2026-01-01T00:00:00+00:00",
+        "file_hash": hashlib.sha256(document_id.encode("utf-8")).hexdigest(),
     }
 
 
@@ -125,3 +126,71 @@ def test_deleting_document_also_deletes_only_its_chunks():
     assert [row["chunk_id"] for row in remaining] == second_ids
     assert count_rows("documents") == 1
     assert count_rows("chunks") == 1
+
+
+def test_file_hash_lookup_and_backfill():
+    document = make_document("doc-1")
+    database.save_document_with_chunks(document, [])
+
+    assert database.get_document_by_file_hash(document["file_hash"]) == document
+    assert database.get_document_by_file_hash("missing-hash") is None
+
+    # Simulate a document saved before file hashes were recorded.
+    with closing(database.get_connection()) as connection:
+        with connection:
+            connection.execute(
+                "UPDATE documents SET file_hash = NULL WHERE document_id = ?",
+                ("doc-1",),
+            )
+
+    assert database.list_documents_without_file_hash() == [
+        {"document_id": "doc-1", "stored_filename": "doc-1.pdf"}
+    ]
+
+    database.set_document_file_hash("doc-1", "backfilled-hash")
+
+    assert database.list_documents_without_file_hash() == []
+    stored = database.get_document_by_file_hash("backfilled-hash")
+    assert stored is not None
+    assert stored["document_id"] == "doc-1"
+
+
+def test_initialize_database_adds_file_hash_column_to_older_database(database_path):
+    with closing(sqlite3.connect(database_path)) as connection:
+        connection.execute(
+            """
+            CREATE TABLE documents (
+                document_id TEXT PRIMARY KEY,
+                original_filename TEXT NOT NULL,
+                stored_filename TEXT NOT NULL,
+                page_count INTEGER NOT NULL,
+                character_count INTEGER NOT NULL,
+                uploaded_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO documents (
+                document_id, original_filename, stored_filename,
+                page_count, character_count, uploaded_at
+            )
+            VALUES ('old-doc', 'old.pdf', 'old-doc.pdf', 1, 10, '2026-01-01')
+            """
+        )
+        connection.commit()
+
+    database.initialize_database()
+
+    with closing(database.get_connection()) as connection:
+        columns = {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(documents)")
+        }
+        row = connection.execute(
+            "SELECT file_hash FROM documents WHERE document_id = 'old-doc'"
+        ).fetchone()
+
+    assert "file_hash" in columns
+    assert row is not None
+    assert row["file_hash"] is None

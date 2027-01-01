@@ -23,7 +23,8 @@ SCHEMA_STATEMENTS = (
         stored_filename TEXT NOT NULL,
         page_count INTEGER NOT NULL,
         character_count INTEGER NOT NULL,
-        uploaded_at TEXT NOT NULL
+        uploaded_at TEXT NOT NULL,
+        file_hash TEXT
     )
     """,
     """
@@ -73,11 +74,27 @@ def get_connection() -> sqlite3.Connection:
 
 
 def initialize_database() -> None:
-    """Create the database file and tables if they do not exist yet."""
+    """Create tables and add the file_hash column to older databases."""
     with closing(get_connection()) as connection:
         with connection:
             for statement in SCHEMA_STATEMENTS:
                 connection.execute(statement)
+
+            # Stage 5 databases were created before document duplicate checks.
+            # Add the column in place without touching existing rows or files.
+            columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(documents)")
+            }
+            if "file_hash" not in columns:
+                connection.execute("ALTER TABLE documents ADD COLUMN file_hash TEXT")
+
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_documents_file_hash
+                ON documents (file_hash)
+                """
+            )
 
 
 def save_document_with_chunks(
@@ -99,9 +116,9 @@ def save_document_with_chunks(
                 """
                 INSERT INTO documents (
                     document_id, original_filename, stored_filename,
-                    page_count, character_count, uploaded_at
+                    page_count, character_count, uploaded_at, file_hash
                 )
-                VALUES (?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     document["document_id"],
@@ -110,6 +127,7 @@ def save_document_with_chunks(
                     document["page_count"],
                     document["character_count"],
                     document["uploaded_at"],
+                    document["file_hash"],
                 ),
             )
 
@@ -156,7 +174,7 @@ def delete_document(document_id: str) -> None:
             )
 
 
-def get_document(document_id: str) -> dict[str, str | int] | None:
+def get_document(document_id: str) -> dict[str, str | int | None] | None:
     """Return a document's metadata, or None when it is not stored."""
     initialize_database()
 
@@ -167,6 +185,53 @@ def get_document(document_id: str) -> dict[str, str | int] | None:
         ).fetchone()
 
     return dict(row) if row is not None else None
+
+
+def get_document_by_file_hash(
+    file_hash: str,
+) -> dict[str, str | int | None] | None:
+    """Return the first stored document with this PDF file hash, or None."""
+    initialize_database()
+
+    with closing(get_connection()) as connection:
+        row = connection.execute(
+            "SELECT * FROM documents WHERE file_hash = ? LIMIT 1",
+            (file_hash,),
+        ).fetchone()
+
+    return dict(row) if row is not None else None
+
+
+def list_documents_without_file_hash() -> list[dict[str, str]]:
+    """Return documents saved before file hashes were recorded."""
+    initialize_database()
+
+    with closing(get_connection()) as connection:
+        rows = connection.execute(
+            """
+            SELECT document_id, stored_filename
+            FROM documents
+            WHERE file_hash IS NULL
+            """
+        ).fetchall()
+
+    return [dict(row) for row in rows]
+
+
+def set_document_file_hash(document_id: str, file_hash: str) -> None:
+    """Fill in the file hash for one older document."""
+    initialize_database()
+
+    with closing(get_connection()) as connection:
+        with connection:
+            connection.execute(
+                """
+                UPDATE documents
+                SET file_hash = ?
+                WHERE document_id = ? AND file_hash IS NULL
+                """,
+                (file_hash, document_id),
+            )
 
 
 def get_document_chunks(document_id: str) -> list[dict[str, str | int]]:

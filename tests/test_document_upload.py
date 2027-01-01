@@ -1,7 +1,11 @@
 """Tests for Stage 2: PDF upload, validation, storage, and text extraction."""
 
+import hashlib
+from contextlib import closing
+
 from pypdf import PdfReader
 
+from app import database
 from app.services import document_service
 from tests.helpers import build_pdf, saved_files
 
@@ -176,3 +180,98 @@ def test_missing_file_field_returns_validation_error(client):
     response = client.post("/documents/upload")
 
     assert response.status_code == 422
+
+
+def test_duplicate_pdf_is_rejected_even_with_different_filename(
+    client, upload_directory
+):
+    pdf_bytes = build_pdf(["Attendance requirement is 75 percent."])
+
+    first = client.post(
+        "/documents/upload",
+        files={"file": ("policy.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert first.status_code == 201
+    document_id = first.json()["document_id"]
+
+    second = client.post(
+        "/documents/upload",
+        files={"file": ("renamed_copy.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert second.status_code == 409
+    assert second.json() == {"detail": document_service.DUPLICATE_PDF_MESSAGE}
+
+    # The rejected duplicate left no extra file or database row behind.
+    assert len(saved_files(upload_directory)) == 1
+    with closing(database.get_connection()) as connection:
+        document_count = connection.execute(
+            "SELECT COUNT(*) FROM documents"
+        ).fetchone()[0]
+    assert document_count == 1
+    stored = database.get_document_by_file_hash(
+        hashlib.sha256(pdf_bytes).hexdigest()
+    )
+    assert stored is not None
+    assert stored["document_id"] == document_id
+
+
+def test_same_filename_with_different_pdf_content_is_allowed(
+    client, upload_directory
+):
+    first = client.post(
+        "/documents/upload",
+        files={
+            "file": (
+                "policy.pdf",
+                build_pdf(["Policy version one."]),
+                "application/pdf",
+            )
+        },
+    )
+    second = client.post(
+        "/documents/upload",
+        files={
+            "file": (
+                "policy.pdf",
+                build_pdf(["Policy version two."]),
+                "application/pdf",
+            )
+        },
+    )
+
+    assert first.status_code == 201
+    assert second.status_code == 201
+    assert first.json()["document_id"] != second.json()["document_id"]
+    assert len(saved_files(upload_directory)) == 2
+
+
+def test_existing_document_without_file_hash_still_blocks_duplicate(
+    client, upload_directory
+):
+    pdf_bytes = build_pdf(["Legacy stored document."])
+    first = client.post(
+        "/documents/upload",
+        files={"file": ("legacy.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert first.status_code == 201
+    document_id = first.json()["document_id"]
+
+    # Simulate a document row created before file hashes were stored.
+    with closing(database.get_connection()) as connection:
+        with connection:
+            connection.execute(
+                "UPDATE documents SET file_hash = NULL WHERE document_id = ?",
+                (document_id,),
+            )
+
+    second = client.post(
+        "/documents/upload",
+        files={"file": ("legacy_copy.pdf", pdf_bytes, "application/pdf")},
+    )
+
+    assert second.status_code == 409
+    assert second.json() == {"detail": document_service.DUPLICATE_PDF_MESSAGE}
+    assert len(saved_files(upload_directory)) == 1
+    stored = database.get_document(document_id)
+    assert stored is not None
+    assert stored["file_hash"] == hashlib.sha256(pdf_bytes).hexdigest()

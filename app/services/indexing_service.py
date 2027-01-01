@@ -30,6 +30,7 @@ def index_document(
     page_count: int,
     character_count: int,
     page_texts: list[str],
+    file_hash: str,
 ) -> int:
     """Chunk, embed, and store one uploaded document.
 
@@ -64,6 +65,7 @@ def index_document(
         "page_count": page_count,
         "character_count": character_count,
         "uploaded_at": datetime.now(timezone.utc).isoformat(),
+        "file_hash": file_hash,
     }
 
     try:
