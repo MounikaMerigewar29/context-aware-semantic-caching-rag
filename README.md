@@ -4,13 +4,14 @@ A RAG-based document question-answering system that reuses answers to
 semantically similar questions **only when the document chunks supporting those
 answers are still current**.
 
-> **Project status: Stage 3 (document chunking and embeddings) is complete.**
+> **Project status: Stage 4 (Basic RAG) is complete.**
 > The application validates an uploaded PDF, extracts its text with pypdf,
 > splits each page into overlapping chunks, creates embeddings with Sentence
-> Transformers, stores document and chunk metadata in SQLite, and adds the
-> chunk vectors to a FAISS index. RAG answer generation, semantic caching,
-> Gemini integration, dependency tracking, invalidation, evaluation, and the
-> frontend are still planned.
+> Transformers, stores document and chunk metadata in SQLite, adds the chunk
+> vectors to a FAISS index, and answers questions by retrieving relevant chunks
+> and sending them to Gemini with source references. Semantic caching,
+> dependency tracking, invalidation, evaluation, and the frontend are still
+> planned.
 
 ## 1. Problem
 
@@ -91,9 +92,18 @@ Stage 3: after a valid PDF is saved (still inside POST /documents/upload)
                    -> app/services/vector_store.py
                         -> FAISS inner-product index in data/faiss.index
               <- same 201 JSON summary as Stage 2
+
+Stage 4: Client -> POST /questions/ask {"question": "..."}
+              -> app/routes/questions.py
+                   -> validate question and top_k
+              -> app/services/rag.py
+                   -> app/services/indexing_service.py
+                        -> embed question, search FAISS, read chunk rows from SQLite
+                   -> build numbered [Source N] prompt and call Gemini
+              <- 200 JSON answer with source references and token usage
 ```
 
-### Question-answering flow (planned)
+### Full question-answering flow with caching (planned)
 
 ```text
 User interface
@@ -108,6 +118,9 @@ User interface
                            -> save answer and source dependencies
                            -> return the fresh answer
 ```
+
+Stage 4 implements the right-hand "no valid entry" branch only. Every question
+goes through retrieval and Gemini; caching starts in Stage 5.
 
 ### Document update/delete flow (planned)
 
@@ -133,34 +146,37 @@ User updates or deletes a document
 | Sentence Transformers (`sentence-transformers`) | Text embeddings for chunks and search queries | In use (Stage 3) |
 | FAISS (`faiss-cpu`) | Similarity search over chunk embeddings | In use (Stage 3) |
 | SQLite (Python `sqlite3`) | Document and chunk metadata; later cache entries, dependencies, logs | In use (Stage 3: documents and chunks) |
-| Gemini API | Answer generation | Planned |
+| python-dotenv | Loads Gemini settings from the local `.env` file | In use (Stage 4) |
+| Google Gen AI SDK (`google-genai`) | Calls the Gemini API for grounded answer generation | In use (Stage 4) |
 | HTML, CSS, JavaScript | Browser interface | Planned |
 
 Runtime dependencies are `fastapi`, `uvicorn[standard]`, `pypdf`,
 `python-multipart`, `sentence-transformers` (which installs PyTorch, NumPy, and
-other packages it needs), and `faiss-cpu`. Test-only dependencies are `pytest`
-and `httpx2`. The remaining technologies will be added when the stage that
-needs them is implemented.
+other packages it needs), `faiss-cpu`, `python-dotenv`, and `google-genai`.
+Test-only dependencies are `pytest` and `httpx2`. The remaining technologies
+will be added when the stage that needs them is implemented.
 
-## 5. Current folder structure (Stage 3)
+## 5. Current folder structure (Stage 4)
 
 ```text
 MP2/
 ├── app/
 │   ├── __init__.py                 # Marks app/ as a Python package
 │   ├── main.py                     # FastAPI app, router registration, GET /health
-│   ├── config.py                   # Shared project and data directory paths
+│   ├── config.py                   # Paths plus Gemini settings loaded from .env
 │   ├── database.py                 # SQLite setup and document/chunk queries
 │   ├── routes/
 │   │   ├── __init__.py             # Marks routes/ as a Python package
-│   │   └── documents.py            # POST /documents/upload and upload reading
+│   │   ├── documents.py            # POST /documents/upload and upload reading
+│   │   └── questions.py            # POST /questions/ask request/response models
 │   └── services/
 │       ├── __init__.py             # Marks services/ as a Python package
 │       ├── document_service.py     # PDF validation, extraction, UUID storage, indexing call
 │       ├── chunking.py             # Page-aware text splitting and chunk metadata
 │       ├── embeddings.py           # Sentence Transformer model wrapper
 │       ├── indexing_service.py     # Indexes uploads and searches similar chunks
-│       └── vector_store.py         # FAISS index persistence and search
+│       ├── vector_store.py         # FAISS index persistence and search
+│       └── rag.py                  # Retrieval, Gemini prompt, grounded answer, sources
 ├── tests/
 │   ├── __init__.py                 # Marks tests/ as a Python package
 │   ├── conftest.py                 # Isolates uploads, SQLite, and FAISS for every test
@@ -170,10 +186,11 @@ MP2/
 │   ├── test_document_upload.py     # Stage 2 API tests for success and error cases
 │   ├── test_embeddings_and_similarity.py  # Real model and semantic search tests
 │   ├── test_indexing.py            # Upload -> chunks -> SQLite -> FAISS wiring
+│   ├── test_rag.py                 # Stage 4 ask endpoint with mocked Gemini
 │   └── test_vector_store.py        # FAISS add, search, persistence, errors
 ├── .vscode/
 │   └── settings.json               # Local VS Code interpreter settings (ignored by Git)
-├── .env.example                    # Placeholder configuration names (not loaded yet)
+├── .env.example                    # Template configuration; copy to local .env
 ├── .gitignore                      # Keeps secrets, environments, uploads, and databases out of Git
 ├── pyrightconfig.json              # Points Pylance at .venv and the project root
 ├── README.md                       # Project documentation
@@ -358,8 +375,6 @@ Folders and files will be added only when the stage that needs them is
 implemented:
 
 ```text
-app/routes/questions.py        # Stage 4: ask questions
-app/services/rag.py            # Stage 4: retrieval and Gemini answer generation
 app/services/semantic_cache.py # Stages 5-7: cache lookup, validation, storage
 app/services/invalidation.py   # Stage 7: find and invalidate affected cache entries
 frontend/                      # Stage 9: index.html, styles.css, app.js
@@ -368,12 +383,120 @@ frontend/                      # Stage 9: index.html, styles.css, app.js
 The cache tables, document update/delete routes, evaluation scripts, and
 frontend are not part of the current stage.
 
-## 8. Setup on Windows
+## 8. Stage 4: Basic RAG question answering
+
+Stage 4 adds one endpoint that accepts a question, retrieves relevant chunks
+from the indexed documents, and asks Gemini for an answer grounded in those
+chunks. There is **no cache yet**: every question that matches indexed chunks
+calls Gemini.
+
+### `POST /questions/ask`
+
+Send a JSON body:
+
+```json
+{
+  "question": "What does the policy say about facilitation payments?",
+  "top_k": 4
+}
+```
+
+- `question` is required (1-2000 characters after trimming). Blank questions
+  are rejected with HTTP 422.
+- `top_k` is optional. It defaults to `4` and must be between `1` and `10`. It
+  controls how many chunks are retrieved before duplicate content is removed.
+
+Success returns HTTP **200 OK**. Example response (values are illustrative):
+
+```json
+{
+  "question": "What does the policy say about facilitation payments?",
+  "answer": "Facilitation payments are not allowed [Source 2].",
+  "sources": [
+    {
+      "source_number": 1,
+      "document_id": "8f14e45f-ea0b-4c5d-9a0e-6d7c8b9a0123",
+      "original_filename": "policy.pdf",
+      "page_number": 1,
+      "chunk_index": 0,
+      "similarity_score": 0.545
+    }
+  ],
+  "model": "gemini-3.5-flash-lite",
+  "usage": {
+    "input_tokens": 455,
+    "output_tokens": 169,
+    "total_tokens": 624
+  }
+}
+```
+
+How the answer is produced (`app/services/rag.py`):
+
+1. The question is trimmed and embedded with the same Sentence Transformer
+   model used for chunks.
+2. FAISS returns the closest chunk IDs; SQLite supplies their text, filename,
+   and page number.
+3. Identical chunk content (same SHA-256 hash, for example from uploading the
+   same PDF twice) is sent to Gemini only once.
+4. Chunks are formatted as numbered excerpts:
+   `[Source 1] File: ... | Page: ...`, followed by the question.
+5. Gemini is asked to use **only** the provided excerpts, say when they do not
+   contain enough information, and cite facts as `[Source N]`. Temperature is
+   `0.0` and `max_output_tokens` is `600`.
+6. The response lists every chunk sent to Gemini in `sources`, in the same
+   `[Source N]` order. An answer may cite only a subset of those sources.
+
+If no chunks are indexed, the endpoint returns HTTP 200 with the fixed answer
+`I could not find relevant information in the uploaded documents.`, empty
+`sources`, and `null` for `model` and `usage`; Gemini is not called.
+
+### Error responses
+
+| Situation | Status | Example `detail` |
+| --- | --- | --- |
+| Missing, blank, or too long question; `top_k` outside 1-10 | 422 | FastAPI validation error |
+| `GEMINI_API_KEY` or `GEMINI_MODEL` missing/placeholder | 503 | `Gemini is not configured. Set GEMINI_API_KEY and GEMINI_MODEL in .env.` |
+| Embedding/FAISS/SQLite retrieval fails | 500 | `The uploaded documents could not be searched. Please try again.` |
+| Gemini request fails or returns empty text | 502 | `The answer could not be generated right now. Please try again.` |
+
+Gemini errors are logged on the server, but the API key is never printed or
+returned in a response.
+
+### Test the question endpoint
+
+1. Make sure `.env` contains your real `GEMINI_API_KEY` and `GEMINI_MODEL`
+   (see section 9.3).
+2. Start the server with `python -m uvicorn app.main:app`.
+3. Upload a PDF through Swagger UI or `curl.exe` (section 10).
+4. Call the endpoint from PowerShell:
+
+```powershell
+$body = @{
+    question = "What does the policy say about facilitation payments?"
+    top_k = 4
+} | ConvertTo-Json
+
+Invoke-RestMethod -Method Post `
+    -Uri "http://127.0.0.1:8000/questions/ask" `
+    -ContentType "application/json" `
+    -Body $body | ConvertTo-Json -Depth 5
+```
+
+Or use Swagger UI at <http://127.0.0.1:8000/docs>: expand **Questions**, click
+**POST `/questions/ask`**, click **Try it out**, enter the JSON body, and click
+**Execute**.
+
+The first question after starting the server loads the embedding model (about
+10-20 seconds). Later questions in the same process only embed the question,
+search FAISS, and call Gemini.
+
+## 9. Setup on Windows
 
 The commands below are for **PowerShell**, run from the project root
 (`C:\MP2` in this workspace).
 
-### 8.1 Create and activate a virtual environment
+### 9.1 Create and activate a virtual environment
 
 ```powershell
 cd C:\MP2
@@ -392,7 +515,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 Command Prompt (cmd.exe) users can run `.venv\Scripts\activate.bat` instead of
 the activation line above.
 
-### 8.2 Install dependencies
+### 9.2 Install dependencies
 
 ```powershell
 python -m pip install --upgrade pip
@@ -405,6 +528,7 @@ Direct dependencies are pinned to versions verified in this workspace
 - FastAPI 0.169.1 and Uvicorn 0.58.0
 - pypdf 7.4.2 and python-multipart 0.0.37
 - sentence-transformers 6.3.0, faiss-cpu 1.16.1, and numpy 2.6.0 (Stage 3)
+- python-dotenv 1.2.5 and google-genai 3.12.0 (Stage 4)
 - pytest 9.2.0 and httpx2 2.18.2 (tests only)
 
 `sentence-transformers` downloads PyTorch and several supporting packages, so
@@ -413,20 +537,35 @@ The first upload or test run also downloads the embedding model (about 90 MB)
 into the Hugging Face cache; after that the model is loaded from the local
 cache.
 
-### 8.3 Optional: create a local `.env`
+### 9.3 Create a local `.env` (required for Stage 4)
 
-The application still does not read `.env` automatically; Stage 3 uses the
-same fixed paths and model name as `.env.example`. Creating `.env` is not
-required:
+Stage 4 reads the Gemini settings from `C:\MP2\.env`. Copy the template and
+edit it:
 
 ```powershell
 Copy-Item .env.example .env
+notepad .env
 ```
 
-`.env` is ignored by Git. When a real Gemini key is added later, never commit
-or share that file.
+In `.env`, set your real key and a model available to your account:
 
-### 8.4 Run the application
+```env
+GEMINI_API_KEY=your_real_key_here
+GEMINI_MODEL=gemini-3.5-flash-lite
+```
+
+- No quotes or spaces around `=`.
+- The application loads `.env` from the project root at startup, so restart
+  the server after changing it.
+- `.env` is ignored by Git; confirm with `git check-ignore -v .env`. Never
+  commit, screenshot, or share it. `.env.example` stays a placeholder template.
+- The other names in `.env.example` still document fixed constants in code
+  (upload folder, database path, index path, embedding model); only the Gemini
+  settings are read from `.env` in Stage 4.
+- Without a valid key and model, uploads and `/health` still work, but
+  `/questions/ask` returns `503`.
+
+### 9.4 Run the application
 
 For normal use, run without the auto-reloader:
 
@@ -450,7 +589,7 @@ worker is starting; that comes from stopping the development reloader. For a
 clean run, and for demonstrations or interviews, use the command without
 `--reload`.
 
-### 8.5 Run the automated tests
+### 9.5 Run the automated tests
 
 ```powershell
 python -m pytest -v
@@ -460,7 +599,7 @@ The semantic similarity tests use the real Sentence Transformer model. If it
 is not in the local Hugging Face cache yet, the first run downloads it; allow
 a few minutes for that first run.
 
-## 9. Test PDF upload through Swagger UI
+## 10. Test PDF upload through Swagger UI
 
 1. Start the server with `python -m uvicorn app.main:app`.
 2. Open <http://127.0.0.1:8000/docs>.
@@ -486,7 +625,7 @@ curl.exe -X POST "http://127.0.0.1:8000/documents/upload" -F "file=@C:\path\to\p
 Do not use plain `curl` in PowerShell; it is an alias for a different command.
 Use `curl.exe` as shown.
 
-## 10. Test the health check
+## 11. Test the health check
 
 With the server running:
 
@@ -506,11 +645,11 @@ Expected response:
 {"status":"ok"}
 ```
 
-## 11. Automated tests
+## 12. Automated tests
 
 `tests/conftest.py` redirects `data/uploads/`, `data/app.db`, and
 `data/faiss.index` to a temporary folder for every test, so the real `data/`
-folder is never touched. The suite currently has **51 tests** and covers:
+folder is never touched. The suite currently has **63 tests** and covers:
 
 - `test_document_upload.py` (Stage 2): `GET /health`; valid multi-page PDF
   extraction, character count, preview, and saved bytes; UUID-based storage and
@@ -532,8 +671,15 @@ folder is never touched. The suite currently has **51 tests** and covers:
   384-dimensional normalized vectors; related sentences score higher than
   unrelated ones; paraphrased policy questions retrieve the correct page from
   a three-page PDF.
+- `test_rag.py` (Stage 4): `/questions/ask` retrieves chunks, builds the
+  numbered prompt, returns the grounded answer, source references, model, and
+  token usage; respects `top_k`; removes duplicate chunk content; handles an
+  empty index without calling Gemini; rejects invalid requests; and maps
+  missing Gemini configuration (`503`), Gemini failures (`502`), and retrieval
+  failures (`500`) to clear errors. Gemini and the embedder are faked here, so
+  these tests need no API key or network access.
 
-## 12. Evaluation plan
+## 13. Evaluation plan
 
 After the four system variants exist, they will be compared using actual
 experiments:
@@ -548,7 +694,7 @@ response latency, stale-answer rate, unnecessary invalidations, answer
 correctness, token usage, and estimated API cost. No performance numbers are
 claimed yet because none of these experiments has been run.
 
-## 13. Troubleshooting
+## 14. Troubleshooting
 
 ### Pylance says `Import "fastapi" could not be resolved`
 
@@ -599,8 +745,33 @@ upload again; the model stays in the local cache after the first successful
 download. Failed indexing requests return `500`, remove the saved PDF, and
 leave no partial database rows behind.
 
-### `ImportError` or `ModuleNotFoundError` for `faiss` or `sentence_transformers`
+### `POST /questions/ask` returns `503` "Gemini is not configured"
 
-Run the install command from section 8.2 using the project's virtual
+Check that `C:\MP2\.env` exists, contains your real `GEMINI_API_KEY` (not the
+`replace_with_...` placeholder), and sets `GEMINI_MODEL` to a model available to
+your account. Restart the server after editing `.env`. Do not put the key in
+`.env.example` and do not paste it into chat.
+
+### `POST /questions/ask` returns `502` "The answer could not be generated right now"
+
+This means the Gemini request failed or returned no text. Check the server
+console for the logged error (the key itself is never logged). Common causes:
+
+- No internet connection or a temporary Gemini service problem.
+- An invalid or revoked API key; create a new key in Google AI Studio if needed.
+- A model name that is not available to your key; try `gemini-3.5-flash-lite`
+  or another model marked Free Tier on the Gemini pricing page.
+- Free-tier rate limits reached; wait and try again later.
+
+### `POST /questions/ask` returns `500` "The uploaded documents could not be searched"
+
+Retrieval failed while embedding the question or reading SQLite/FAISS. Confirm
+that `data/app.db` and `data/faiss.index` exist and were created by uploads on
+this server, then try again. If the files were deleted or replaced, upload the
+PDF again to rebuild them.
+
+### `ImportError` or `ModuleNotFoundError` for `faiss`, `sentence_transformers`, or `google.genai`
+
+Run the install command from section 9.2 using the project's virtual
 environment, then confirm that VS Code / Pylance uses
 `C:\MP2\.venv\Scripts\python.exe` (see the Pylance section above).

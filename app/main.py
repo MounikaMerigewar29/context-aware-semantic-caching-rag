@@ -1,12 +1,13 @@
 """FastAPI application entry point.
 
-Stage 2 provides the health check and PDF upload/text-extraction endpoints.
-Retrieval, semantic caching, and invalidation will be added in later stages.
+Stages 1-4 provide the health check, PDF upload/extraction, document indexing,
+and basic RAG question answering. Semantic caching and invalidation will be
+added in later stages.
 """
 
 from fastapi import FastAPI
 
-from app.routes import documents
+from app.routes import documents, questions
 
 app = FastAPI(
     title="Context-Aware Semantic Caching for RAG Applications",
@@ -14,11 +15,13 @@ app = FastAPI(
         "A document question-answering API that will reuse valid cached "
         "answers and invalidate answers when their source chunks change."
     ),
-    version="0.2.0",
+    version="0.3.0",
 )
 
-# Attach the document routes (POST /documents/upload) to the application.
+# Attach the document routes (POST /documents/upload) and question route
+# (POST /questions/ask) to the application.
 app.include_router(documents.router)
+app.include_router(questions.router)
 
 
 @app.get("/health", tags=["System"], summary="Check whether the API is running")
