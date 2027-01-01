@@ -1,13 +1,15 @@
-"""Stages 4-6: answer questions from documents, with exact and semantic caching.
+"""Stages 4-7: grounded answers with context-aware exact and semantic caching.
 
 The flow for a question is:
-1. Check the exact-match cache using the normalized question and top_k.
-2. On an exact miss, embed the question once and compare it with cached
-   questions that used the same top_k (cosine similarity).
-3. If the best similarity is at least SEMANTIC_CACHE_THRESHOLD, return that
-   cached answer.
+1. Check the exact-match cache using the normalized question and top_k, and
+   verify that every source chunk it depends on is still unchanged.
+2. On an exact miss or stale entry, embed the question once and compare it
+   with cached questions that used the same top_k (cosine similarity).
+3. If a sufficiently similar cached answer exists and all of its source chunks
+   are still unchanged, return it.
 4. Otherwise retrieve the most similar document chunks, ask Gemini using only
-   those excerpts, and store the answer together with the question embedding.
+   those excerpts, and store the answer with its question embedding and the
+   chunk dependencies that future cache hits must validate.
 """
 
 import json
@@ -94,6 +96,36 @@ def _decode_cached_sources(sources_json: Any) -> list[Any] | None:
     return sources
 
 
+def _cached_answer_is_current(normalized_question: str, top_k: int) -> bool:
+    """Return True only when every saved source chunk still has the same hash.
+
+    An entry without dependency rows (for example one created by an older
+    Stage 5/6 version) cannot be proven fresh, so it is invalidated and missed.
+    """
+    try:
+        dependencies_are_valid = database.are_cache_dependencies_valid(
+            normalized_question,
+            top_k,
+        )
+    except Exception:
+        logger.exception("Cache dependency validation failed")
+        return False
+
+    if dependencies_are_valid:
+        return True
+
+    logger.info(
+        "Invalidating cache entry %r (top_k=%s) because its dependencies are stale",
+        normalized_question,
+        top_k,
+    )
+    try:
+        database.delete_exact_cache_entry(normalized_question, top_k)
+    except Exception:
+        logger.exception("Could not delete an invalid cache entry")
+    return False
+
+
 def _read_cached_answer(
     normalized_question: str,
     top_k: int,
@@ -106,6 +138,9 @@ def _read_cached_answer(
         return None
 
     if entry is None:
+        return None
+
+    if not _cached_answer_is_current(normalized_question, top_k):
         return None
 
     sources = _decode_cached_sources(entry["sources_json"])
@@ -199,6 +234,12 @@ def _read_semantic_cached_answer(
     for score, entry in scored_entries:
         if score < threshold:
             break
+        normalized_question = entry.get("normalized_question")
+        entry_top_k = entry.get("top_k")
+        if not isinstance(normalized_question, str) or not isinstance(entry_top_k, int):
+            continue
+        if not _cached_answer_is_current(normalized_question, entry_top_k):
+            continue
         sources = _decode_cached_sources(entry["sources_json"])
         if sources is None:
             continue
@@ -244,8 +285,9 @@ def _store_cached_answer(
     model: str,
     usage: dict[str, int | None],
     question_embedding: np.ndarray | None,
+    chunk_dependencies: list[dict[str, str | int]],
 ) -> None:
-    """Save a fresh answer and its question embedding; failures are only logged."""
+    """Save a fresh answer, embedding, and dependencies; failures are logged."""
     try:
         embedding_bytes = (
             _embedding_to_bytes(question_embedding)
@@ -261,6 +303,7 @@ def _store_cached_answer(
             model=model,
             usage=usage,
             question_embedding=embedding_bytes,
+            chunk_dependencies=chunk_dependencies,
         )
     except Exception:
         logger.exception("Saving cache entry failed")
@@ -465,6 +508,13 @@ def answer_question(
         "cache_hit_type": None,
         "cache_similarity": None,
     }
+    chunk_dependencies = [
+        {
+            "chunk_id": int(chunk["chunk_id"]),
+            "content_hash": str(chunk["content_hash"]),
+        }
+        for chunk in chunks
+    ]
     _store_cached_answer(
         normalized_question=normalized_question,
         top_k=top_k,
@@ -474,5 +524,6 @@ def answer_question(
         model=model,
         usage=usage,
         question_embedding=question_embedding,
+        chunk_dependencies=chunk_dependencies,
     )
     return result

@@ -111,3 +111,49 @@ def test_invalid_shapes_and_counts_are_rejected(faiss_index_path):
 
     # No temporary file should be left behind after successful writes.
     assert not faiss_index_path.with_name(faiss_index_path.name + ".tmp").exists()
+
+
+def test_remove_embeddings_deletes_only_the_requested_vectors(faiss_index_path):
+    vector_store.add_embeddings(
+        [10, 20, 30],
+        np.array(
+            [[1.0, 0.0], [0.0, 1.0], [0.6, 0.8]],
+            dtype=np.float32,
+        ),
+    )
+
+    vector_store.remove_embeddings([20])
+    vector_store.remove_embeddings([])
+    vector_store.remove_embeddings([999])
+
+    matches = vector_store.search_embeddings(
+        np.array([1.0, 0.0], dtype=np.float32), top_k=10
+    )
+    assert [chunk_id for chunk_id, _score in matches] == [10, 30]
+
+
+def test_update_embeddings_removes_and_adds_in_one_operation(faiss_index_path):
+    vector_store.add_embeddings(
+        [10, 20],
+        np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32),
+    )
+
+    vector_store.update_embeddings(
+        [10],
+        [30],
+        np.array([[0.8, 0.6]], dtype=np.float32),
+    )
+
+    saved_index = faiss.read_index(str(faiss_index_path))
+    assert saved_index.ntotal == 2
+    stored_ids = set(faiss.vector_to_array(saved_index.id_map))
+    assert stored_ids == {20, 30}
+    matches = vector_store.search_embeddings(
+        np.array([1.0, 0.0], dtype=np.float32), top_k=10
+    )
+    assert [chunk_id for chunk_id, _score in matches] == [30, 20]
+
+
+def test_update_embeddings_requires_vectors_for_new_ids(faiss_index_path):
+    with pytest.raises(VectorStoreError):
+        vector_store.update_embeddings([], [10], None)

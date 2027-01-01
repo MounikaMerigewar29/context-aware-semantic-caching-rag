@@ -92,6 +92,100 @@ def index_document(
     return len(chunks)
 
 
+def update_document(
+    document_id: str,
+    original_filename: str,
+    stored_filename: str,
+    page_count: int,
+    character_count: int,
+    page_texts: list[str],
+    file_hash: str,
+) -> dict[str, int]:
+    """Re-index an existing document and return chunk/invalidation counts.
+
+    Unchanged chunks keep their SQLite IDs and FAISS vectors. Removed or
+    changed chunks are deleted from both stores, and cached answers that
+    depended on them are invalidated by the database layer.
+    """
+    try:
+        chunks = chunking.chunk_pages(page_texts)
+    except Exception as exc:
+        logger.exception("Chunking failed for updated document %s", document_id)
+        raise IndexingError("The updated document text could not be split into chunks.") from exc
+
+    vectors = None
+    if chunks:
+        try:
+            vectors = embeddings.embed_texts([chunk.text for chunk in chunks])
+        except Exception as exc:
+            logger.exception(
+                "Embedding generation failed for updated document %s", document_id
+            )
+            raise IndexingError(
+                "The updated document text could not be converted into embeddings."
+            ) from exc
+        if vectors.ndim != 2 or vectors.shape[0] != len(chunks):
+            raise IndexingError("The embedding model returned an unexpected result.")
+
+    vectors_by_chunk_index: dict[int, np.ndarray] = {}
+    if vectors is not None:
+        for index, chunk in enumerate(chunks):
+            vectors_by_chunk_index[chunk.chunk_index] = vectors[index]
+
+    document = {
+        "original_filename": original_filename,
+        "stored_filename": stored_filename,
+        "page_count": page_count,
+        "character_count": character_count,
+        "uploaded_at": datetime.now(timezone.utc).isoformat(),
+        "file_hash": file_hash,
+    }
+
+    def apply_vector_changes(
+        removed_chunk_ids: list[int],
+        added_chunks: list[tuple[int, int]],
+    ) -> None:
+        if not removed_chunk_ids and not added_chunks:
+            return
+        added_chunk_ids = [chunk_id for chunk_id, _index in added_chunks]
+        added_vectors = None
+        if added_chunks:
+            added_vectors = np.asarray(
+                [
+                    vectors_by_chunk_index[chunk_index]
+                    for _chunk_id, chunk_index in added_chunks
+                ],
+                dtype=np.float32,
+            )
+        vector_store.update_embeddings(
+            removed_chunk_ids,
+            added_chunk_ids,
+            added_vectors,
+        )
+
+    try:
+        stats = database.update_document_with_chunks(
+            document_id=document_id,
+            document=document,
+            chunks=chunks,
+            after_chunks_saved=apply_vector_changes,
+        )
+    except Exception as exc:
+        logger.exception("Saving updated document %s failed", document_id)
+        raise IndexingError("The updated document could not be saved.") from exc
+
+    return stats
+
+
+def remove_chunks_from_index(chunk_ids: list[int]) -> None:
+    """Remove deleted document chunks from the FAISS index."""
+    try:
+        vector_store.remove_embeddings(chunk_ids)
+    except Exception as exc:
+        logger.exception("Removing deleted chunks from the FAISS index failed")
+        raise IndexingError("The document could not be removed from the search index.") from exc
+
+
 def search_similar_chunks(
     query: str,
     top_k: int = 5,

@@ -4,16 +4,19 @@ A RAG-based document question-answering system that reuses answers to
 semantically similar questions **only when the document chunks supporting those
 answers are still current**.
 
-> **Project status: Stage 6 (Conventional semantic cache) is complete.**
+> **Project status: Stage 7 (Context-aware semantic cache) is complete.**
 > The application validates an uploaded PDF, extracts its text with pypdf,
 > splits each page into overlapping chunks, creates embeddings with Sentence
 > Transformers, stores document and chunk metadata in SQLite, adds the chunk
 > vectors to a FAISS index, and answers questions by retrieving relevant chunks
 > and sending them to Gemini with source references. Repeated identical
 > questions use the exact-match cache, and semantically similar questions use
-> the conventional semantic cache (cosine similarity threshold). Duplicate PDF
-> uploads are rejected by content hash. Source dependency tracking,
-> invalidation, evaluation, and the frontend are still planned.
+> the semantic cache (cosine similarity threshold). Cached answers record the
+> document chunks they depend on, and a cached answer is returned only when
+> those chunks are still unchanged. Documents can be listed, updated, or
+> deleted; only cache entries affected by changed or removed chunks are
+> invalidated. Duplicate PDF uploads are rejected by content hash. Evaluation
+> and the frontend are still planned.
 
 ## 1. Problem
 
@@ -127,9 +130,27 @@ Stage 6: after an exact-cache miss on POST /questions/ask
               <- miss: reuse the same question embedding for Stage 4 retrieval,
                  generate a fresh answer, save the answer + question embedding
                  in SQLite, return cache_hit false
+
+Stage 7: before every exact or semantic cache hit, and on document changes
+              -> app/services/rag.py
+                   -> app/database.py
+                        -> compare saved cache_dependencies with current
+                           chunks and content hashes
+              <- dependencies unchanged: return cached answer
+              <- stale, missing, or legacy entry: delete that cache entry and
+                 produce a fresh answer
+              -> app/routes/documents.py
+                   -> PUT /documents/{document_id} (replace PDF)
+                        -> reuse unchanged chunk rows and FAISS vectors
+                        -> remove changed/removed chunks from SQLite + FAISS
+                        -> invalidate only cache entries depending on them
+                   -> DELETE /documents/{document_id}
+                        -> remove document, chunks, file, FAISS vectors, and
+                           only cache entries depending on its chunks
+              <- JSON summary including invalidated_cache_entries
 ```
 
-### Context-aware semantic caching flow (Stage 7, planned)
+### Context-aware semantic caching flow (Stage 7)
 
 ```text
 User interface
@@ -146,12 +167,12 @@ User interface
 ```
 
 Stage 4 implemented the right-hand "no valid entry" branch. Stage 5 added an
-exact-match cache, and Stage 6 adds a conventional semantic cache that can
-reuse answers for paraphrased questions. Stage 6 does **not** yet check whether
-the cached answer's source chunks are still current; source freshness and
-selective invalidation are added in Stage 7.
+exact-match cache, and Stage 6 added a conventional semantic cache that can
+reuse answers for paraphrased questions. Stage 7 now connects cached answers
+to the specific chunk rows and content hashes that supported them and validates
+those dependencies before returning any cached answer.
 
-### Document update/delete flow (planned)
+### Document update/delete flow (Stage 7)
 
 ```text
 User updates or deletes a document
@@ -174,7 +195,7 @@ User updates or deletes a document
 | pytest + httpx2 | Automated API tests through FastAPI's test client | In use |
 | Sentence Transformers (`sentence-transformers`) | Text embeddings for chunks and search queries | In use (Stage 3) |
 | FAISS (`faiss-cpu`) | Similarity search over chunk embeddings | In use (Stage 3) |
-| SQLite (Python `sqlite3`) | Document, chunk, and cached-answer data including question embeddings; later dependencies and logs | In use (Stages 3-6: documents, chunks, exact_cache with embeddings) |
+| SQLite (Python `sqlite3`) | Document, chunk, cached-answer, question-embedding, and chunk-dependency data; later logs | In use (Stages 3-7: documents, chunks, exact_cache with embeddings, cache_dependencies) |
 | python-dotenv | Loads Gemini settings from the local `.env` file | In use (Stage 4) |
 | Google Gen AI SDK (`google-genai`) | Calls the Gemini API for grounded answer generation | In use (Stage 4) |
 | HTML, CSS, JavaScript | Browser interface | Planned |
@@ -185,7 +206,7 @@ other packages it needs), `faiss-cpu`, `python-dotenv`, and `google-genai`.
 Test-only dependencies are `pytest` and `httpx2`. The remaining technologies
 will be added when the stage that needs them is implemented.
 
-## 5. Current folder structure (Stage 6)
+## 5. Current folder structure (Stage 7)
 
 ```text
 MP2/
@@ -193,32 +214,33 @@ MP2/
 │   ├── __init__.py                 # Marks app/ as a Python package
 │   ├── main.py                     # FastAPI app, router registration, GET /health
 │   ├── config.py                   # Paths plus Gemini and cache settings from .env
-│   ├── database.py                 # SQLite setup for documents, chunks, cache + embeddings
+│   ├── database.py                 # SQLite for documents, chunks, cache, embeddings, dependencies
 │   ├── routes/
 │   │   ├── __init__.py             # Marks routes/ as a Python package
-│   │   ├── documents.py            # POST /documents/upload and upload reading
+│   │   ├── documents.py            # POST upload + GET/PUT/DELETE document routes
 │   │   └── questions.py            # POST /questions/ask request/response models
 │   └── services/
 │       ├── __init__.py             # Marks services/ as a Python package
-│       ├── document_service.py     # PDF validation, extraction, UUID storage, indexing call
+│       ├── document_service.py     # PDF validation, extraction, storage, update/delete
 │       ├── chunking.py             # Page-aware text splitting and chunk metadata
 │       ├── embeddings.py           # Sentence Transformer model wrapper
-│       ├── indexing_service.py     # Indexes uploads and searches similar chunks
-│       ├── vector_store.py         # FAISS index persistence and search
-│       └── rag.py                  # Exact/semantic cache, retrieval, Gemini prompt, sources
+│       ├── indexing_service.py     # Indexes searches, updates, and removes chunks
+│       ├── vector_store.py         # FAISS add/search/remove/update persistence
+│       └── rag.py                  # Context-aware exact/semantic cache, retrieval, Gemini, sources
 ├── tests/
 │   ├── __init__.py                 # Marks tests/ as a Python package
 │   ├── conftest.py                 # Isolates uploads, SQLite, and FAISS for every test
 │   ├── helpers.py                  # Test PDF builder and small helpers
 │   ├── test_chunking.py            # Chunk size, overlap, page numbers, hashes
-│   ├── test_database.py            # SQLite save, lookup, rollback, cascade delete
+│   ├── test_context_aware_cache.py # Stage 7 dependency validation, update/delete invalidation
+│   ├── test_database.py            # SQLite save, lookup, rollback, cascade delete, migrations
 │   ├── test_document_upload.py     # Stage 2 API tests for success and error cases
 │   ├── test_embeddings_and_similarity.py  # Real model and semantic search tests
 │   ├── test_exact_cache.py         # Stage 5 exact-match cache hit/miss behavior
 │   ├── test_semantic_cache.py      # Stage 6 similarity hits, threshold, fallbacks
 │   ├── test_indexing.py            # Upload -> chunks -> SQLite -> FAISS wiring
 │   ├── test_rag.py                 # Stage 4 ask endpoint with mocked Gemini
-│   └── test_vector_store.py        # FAISS add, search, persistence, errors
+│   └── test_vector_store.py        # FAISS add, search, remove, update, errors
 ├── .vscode/
 │   └── settings.json               # Local VS Code interpreter settings (ignored by Git)
 ├── .env.example                    # Template configuration; copy to local .env
@@ -235,7 +257,7 @@ real uploads, database, or index. `.venv/`, `__pycache__/`, and
 `.pytest_cache/` are local development artifacts and are not part of the
 source tree.
 
-## 6. Upload API (Stage 2, extended by Stages 3-5)
+## 6. Upload API (Stage 2, extended by later stages)
 
 ### `POST /documents/upload`
 
@@ -276,7 +298,8 @@ format itself is unchanged from Stage 2.
 - Documents saved before duplicate detection existed have their hash filled in
   from the stored PDF file the next time an upload is checked, so they also
   block duplicates. Existing duplicate rows from earlier uploads are left
-  untouched until the Stage 7 delete feature is added.
+  untouched unless you explicitly delete one with
+  `DELETE /documents/{document_id}` (section 11.2).
 - The same filename with different PDF content is allowed.
 - The 10 MB limit is checked by the route while it reads the upload in 1 MB
   chunks, and again by the service before extraction.
@@ -327,7 +350,7 @@ validation, and the retrieval function is ready for Stage 4 to call.
 - Every chunk records: `document_id`, `chunk_index` (0-based across the whole
   document), `page_number`, `text`, `character_count`, and `content_hash`
   (SHA-256 of the chunk text). The hash identifies the exact chunk content and
-  will be used for change detection in Stage 7.
+  is used for change detection and cache dependency validation in Stage 7.
 - A page with no extractable text produces no chunks.
 
 ### 7.2 Embeddings (`app/services/embeddings.py`)
@@ -342,8 +365,8 @@ validation, and the retrieval function is ready for Stage 4 to call.
 
 ### 7.3 SQLite storage (`app/database.py`, file `data/app.db`)
 
-Stage 3 creates two tables (Stage 5 later adds the cache table described in
-section 9):
+Stage 3 creates two tables; Stages 5-7 later add the cache tables described in
+sections 9-11:
 
 ```text
 documents
@@ -372,6 +395,9 @@ existing rows or files.
 - If adding vectors to FAISS fails after the SQLite rows were inserted, the
   document row is deleted (its chunks cascade) and `document_service.py`
   removes the saved PDF, keeping SQLite, FAISS, and `data/uploads/` consistent.
+- Stage 7 adds vector removal (`remove_embeddings`) and a combined
+  remove/add operation (`update_embeddings`) for document updates and deletes.
+  Unchanged chunks keep their existing FAISS vectors.
 - The index is read from disk for each operation. This keeps the code simple
   and always reflects the current file; for this project's data size the cost
   is negligible.
@@ -413,28 +439,29 @@ Documents uploaded before Stage 3 (PDFs already sitting in `data/uploads/`)
 are not imported into SQLite or FAISS automatically; upload them again to
 index them.
 
-### 7.6 Planned later modules
+### 7.6 Later modules
 
 Folders and files will be added only when the stage that needs them is
 implemented:
 
 ```text
-app/services/invalidation.py   # Stage 7: find and invalidate affected cache entries
 frontend/                      # Stage 9: index.html, styles.css, app.js
 ```
 
-Exact and semantic cache lookup live in `app/services/rag.py`; the shared
-`exact_cache` table (including question embeddings) lives in `app/database.py`.
-Document update/delete routes, dependency/freshness validation, evaluation
-scripts, and the frontend are not part of the current stage.
+Context-aware cache lookup, dependency validation, and selective invalidation
+live in `app/services/rag.py` and `app/database.py`; document update/delete
+routes live in `app/routes/documents.py`. The evaluation stage and the frontend
+are not part of the current stage.
 
 ## 8. Stage 4: Basic RAG question answering
 
 Stage 4 introduced the question endpoint that retrieves relevant chunks from
 the indexed documents and asks Gemini for an answer grounded in those chunks.
-Stage 5 adds an exact-match lookup first (section 9), and Stage 6 adds a
-semantic-similarity lookup next (section 10). The flow below describes how a
-fresh answer is produced on the first ask or a cache miss.
+Stage 5 adds an exact-match lookup first (section 9), Stage 6 adds a
+semantic-similarity lookup next (section 10), and Stage 7 validates each cached
+answer's source-chunk dependencies before returning it (section 11). The flow
+below describes how a fresh answer is produced on the first ask or a cache
+miss/stale entry.
 
 ### `POST /questions/ask`
 
@@ -498,6 +525,9 @@ How a fresh answer is produced (`app/services/rag.py`):
    `0.0` and `max_output_tokens` is `600`.
 6. The response lists every chunk sent to Gemini in `sources`, in the same
    `[Source N]` order. An answer may cite only a subset of those sources.
+7. When the answer is cached, the SQLite chunk ID and content hash of every
+   retrieved source chunk are saved as its dependencies (section 11), so later
+   cache hits can check whether those chunks are still unchanged.
 
 If no chunks are indexed, the endpoint returns HTTP 200 with `cache_hit: false`,
 `cache_hit_type: null`, `cache_similarity: null`, the fixed answer `I could not
@@ -520,9 +550,9 @@ returned in a response.
 ### Test the question endpoint
 
 1. Make sure `.env` contains your real `GEMINI_API_KEY` and `GEMINI_MODEL`
-   (see section 11.3).
+   (see section 12.3).
 2. Start the server with `python -m uvicorn app.main:app`.
-3. Upload a PDF through Swagger UI or `curl.exe` (section 12).
+3. Upload a PDF through Swagger UI or `curl.exe` (section 13).
 4. Call the endpoint from PowerShell:
 
 ```powershell
@@ -561,12 +591,14 @@ Gemini call. Stage 6 adds a semantic-similarity layer after this exact lookup.
    - collapse repeated internal whitespace
 2. The cache key is `(normalized_question, top_k)`. A different `top_k` is a
    different cache entry because it requests a different amount of context.
-3. On a cache hit, the saved answer, sources, model, and token usage are
-   returned with `"cache_hit": true`, `"cache_hit_type": "exact"`, and
-   `"cache_similarity": null`. Embedding and retrieval are skipped.
-4. On an exact-cache miss, Stage 6 checks semantic similarity (section 10). If
-   that also misses, the Stage 4 flow runs and the result is stored in SQLite
-   with `"cache_hit": false` and `"cache_hit_type": null`.
+3. On a cache hit, its saved chunk dependencies are validated first
+   (section 11). If they are still current, the saved answer, sources, model,
+   and token usage are returned with `"cache_hit": true`,
+   `"cache_hit_type": "exact"`, and `"cache_similarity": null`. Embedding and
+   retrieval are skipped.
+4. On an exact-cache miss or stale entry, Stage 6 checks semantic similarity
+   (section 10). If that also misses, the Stage 4 flow runs and the result is
+   stored in SQLite with `"cache_hit": false` and `"cache_hit_type": null`.
 
 Normalization and cache decisions live in `app/services/rag.py`; SQLite
 lookup/save functions live in `app/database.py`.
@@ -585,7 +617,9 @@ exact_cache
 
 `sources` is stored as JSON so a cache hit returns the same source references as
 the original answer whenever the server restarts. The same table stores entries
-for both exact and semantic lookups.
+for both exact and semantic lookups. Stage 7 adds the `cache_dependencies` table
+(section 11.1) that links each cached answer to the current chunk hashes it
+relied on.
 
 ### 9.3 What is and is not cached
 
@@ -597,8 +631,9 @@ for both exact and semantic lookups.
 - Punctuation differences and paraphrases miss the **exact** cache. Stage 6
   checks them with semantic similarity; sufficiently similar questions can still
   return a cached answer with `cache_hit_type: "semantic"`.
-- Document changes/deletions do not invalidate entries yet. Invalidation arrives
-  in Stage 7.
+- Document changes/deletions invalidate affected entries only; Stage 7 checks
+  chunk dependencies before a hit and updates/deletes invalidate dependent
+  answers (section 11).
 - If reading or saving the cache fails, the request logs the error and falls
   back to a fresh Stage 4 answer instead of failing the user's question.
 
@@ -667,7 +702,10 @@ sources, model, and token usage.
 
 Existing Stage 5 cache rows have no embedding at first. On the next semantic
 lookup, the stored question is embedded, saved back into its row, and included
-in the comparison. Existing rows, files, and answers are not deleted.
+in the comparison. Stage 7 then adds dependency tracking: cache rows created
+before Stage 7 have no dependency rows, so they are treated as stale on first
+use and regenerated once with dependencies (section 11.1). Existing documents,
+chunks, and PDF files are not deleted.
 
 ### 10.3 Cache fields in the response
 
@@ -680,17 +718,19 @@ in the comparison. Existing rows, files, and answers are not deleted.
 The fixed no-documents message is still not cached, and the same `top_k` is
 required for a semantic match.
 
-### 10.4 Important limitation
+### 10.4 Limitation addressed in Stage 7
 
-Because this stage compares only question similarity, a cached answer can become
-outdated if a supporting document is later changed or deleted; the conventional
-cache has no way to know. Document update/delete endpoints and chunk-dependency
-validation are not part of Stage 6. Stage 7 will record which chunks supported
-each cached answer and invalidate only affected entries when those chunks change.
+A conventional semantic cache compares only question similarity, so a cached
+answer could become outdated if a supporting document were later changed or
+deleted. Stage 6 intentionally kept that limitation to show the difference
+between similarity matching and context awareness. Stage 7 adds chunk
+dependency tracking, validation before cache hits, document update/delete
+endpoints, and selective invalidation (section 11).
 
 ### 10.5 Test the semantic cache
 
-1. Restart the server so it loads the Stage 6 code.
+1. Restart the server so it loads the current code. On Stage 7, cache rows
+   saved before dependency tracking may be regenerated once on first use.
 2. Ask a question once (or reuse a question already cached from Stage 5; its
    embedding is backfilled automatically), for example:
    ```json
@@ -722,12 +762,230 @@ each cached answer and invalidate only affected entries when those chunks change
 Semantic hits still embed the incoming question; they skip FAISS retrieval and
 Gemini generation. Exact hits skip all three.
 
-## 11. Setup on Windows
+## 11. Stage 7: Context-aware semantic cache and invalidation
+
+Stage 7 connects every cached answer to the specific document chunks that
+supported it. Before an exact or semantic cached answer is returned, the saved
+dependencies are checked against the current chunks. If any supporting chunk
+was removed or its content changed, that cache entry is invalidated and a fresh
+answer is generated. Document update and delete endpoints perform selective
+invalidation at change time as well.
+
+### 11.1 Dependency tracking and validation
+
+`initialize_database()` creates the `cache_dependencies` table in
+`data/app.db`:
+
+```text
+cache_dependencies
+  normalized_question, top_k (composite key with chunk_id)
+  chunk_id (foreign key -> chunks.id)
+  content_hash (the chunk hash at the time the answer was cached)
+```
+
+- When a fresh answer is saved in `exact_cache`, one dependency row is inserted
+  for every source chunk sent to Gemini (the same chunks listed in `sources`).
+- Before an **exact** cache hit, `app/services/rag.py` checks all dependencies.
+- Before a **semantic** cache hit, candidates are checked in similarity order;
+  a stale candidate is deleted and the next valid candidate can still be used.
+- A cache entry is valid only when it has at least one dependency and every
+  dependency still points to a chunk row with the same `content_hash`.
+- Invalid or missing dependencies cause the stale cache row to be deleted and
+  treated as a cache miss: retrieval and Gemini run, and the fresh answer is
+  saved with new dependencies and its question embedding.
+- Cache entries created by Stages 5-6 have no dependency rows. They cannot be
+  proven fresh, so they are invalidated once on first use and regenerated as
+  fresh answers with dependencies. Existing documents, chunks, PDFs, and
+  embeddings are not deleted.
+- If reading dependencies or checking them fails because of a database error,
+  the request logs the error and safely treats the lookup as a miss rather than
+  returning an unverified cached answer.
+
+### 11.2 Document endpoints
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/documents` | List stored documents with current chunk counts |
+| `PUT` | `/documents/{document_id}` | Replace an existing PDF and re-index changed chunks |
+| `DELETE` | `/documents/{document_id}` | Delete a document and invalidate dependent cache entries |
+
+`POST /documents/upload` keeps its existing Stage 2 response contract and is
+unchanged by Stage 7.
+
+#### `GET /documents`
+
+Returns a JSON list. Example (values are illustrative):
+
+```json
+[
+  {
+    "document_id": "8f14e45f-ea0b-4c5d-9a0e-6d7c8b9a0123",
+    "original_filename": "college_policy.pdf",
+    "page_count": 3,
+    "character_count": 412,
+    "uploaded_at": "2026-01-01T10:00:00+00:00",
+    "chunk_count": 3
+  }
+]
+```
+
+This makes it easy to copy a `document_id` for the update and delete endpoints.
+
+#### `PUT /documents/{document_id}`
+
+Send a `multipart/form-data` request with one file field named `file`, containing
+the replacement PDF. The same PDF validation, extraction, size, and duplicate
+rules apply as for upload. A document is allowed to be replaced with its own
+current PDF bytes, but PDF bytes belonging to a different document are still
+rejected with `409 Conflict`.
+
+Success returns HTTP **200 OK**:
+
+```json
+{
+  "document_id": "8f14e45f-ea0b-4c5d-9a0e-6d7c8b9a0123",
+  "original_filename": "college_policy_v2.pdf",
+  "page_count": 3,
+  "extracted_character_count": 425,
+  "extracted_text_preview": "Attendance requirement: 80 percent. Leave policy: 10 days. ...",
+  "chunk_count": 3,
+  "reused_chunk_count": 2,
+  "replaced_chunk_count": 1,
+  "invalidated_cache_entries": 1
+}
+```
+
+How an update keeps data consistent:
+
+1. The new PDF is validated and extracted before anything is replaced.
+2. The new PDF is saved under a new stored filename; the old PDF file stays
+   untouched until indexing succeeds.
+3. Each new chunk is compared with old chunks by
+   `(chunk_index, page_number, content_hash)`.
+   - **Unchanged chunks** keep their existing SQLite chunk ID and FAISS vector.
+     Cached answers depending on them stay valid.
+   - **Changed or removed chunks** are removed from SQLite and FAISS. Any cache
+     entry depending on one of those chunks is deleted, and
+     `invalidated_cache_entries` reports how many were affected.
+   - **New chunks** get new SQLite IDs and new FAISS vectors.
+4. The document metadata row is updated (`original_filename`, page count,
+   character count, file hash, stored file, upload time).
+5. If chunking, embedding, the database update, or the FAISS update fails, the
+   SQLite transaction is rolled back, the newly saved PDF file is removed, and
+   the old document, old chunks, old PDF file, and cached answers remain
+   unchanged. The endpoint returns `500`.
+
+Errors: `404` `Document not found.`; the same `400`/`413`/`415`/`409` messages
+as upload; `500` `The PDF could not be indexed for search. Please try again.`
+(or a read/storage error message) if the update cannot be completed.
+
+#### `DELETE /documents/{document_id}`
+
+Success returns HTTP **200 OK**:
+
+```json
+{
+  "document_id": "8f14e45f-ea0b-4c5d-9a0e-6d7c8b9a0123",
+  "original_filename": "college_policy.pdf",
+  "deleted": true,
+  "invalidated_cache_entries": 2
+}
+```
+
+Deleting a document:
+
+- deletes the document row and its chunks from SQLite,
+- deletes only cache entries that depend on any removed chunk (entries using
+  other documents remain cached),
+- deletes the document's stored PDF from `data/uploads/`, and
+- removes its vectors from the FAISS index (best-effort cleanup; if cleanup
+  fails, the deleted chunk rows are gone so stale vectors can never be returned
+  as sources).
+
+Returns `404` `Document not found.` when the ID does not exist.
+
+### 11.3 How validation and invalidation work together
+
+There are two layers of protection:
+
+1. **Eager invalidation at change time:** `PUT` and `DELETE` detect removed or
+   changed chunks and immediately delete only the cache entries that depended
+   on them. Unrelated cached answers survive. Unchanged chunks keep their IDs,
+   so unaffected entries remain valid.
+2. **Lazy validation before every cache hit:** even if a chunk row is changed
+   outside the API (for example by a manual database edit), the next exact or
+   semantic lookup compares each saved dependency's `content_hash` with the
+   current chunk hash. A mismatch invalidates that entry and forces a fresh
+   answer.
+
+Cache entries are keyed by normalized question plus `top_k`, so invalidating an
+entry does not affect other `top_k` values or other cached questions unless
+they also depended on a removed/changed chunk.
+
+### 11.4 Test the context-aware cache
+
+1. Restart the server so it loads the Stage 7 code. On the first start,
+   `initialize_database()` creates the `cache_dependencies` table automatically.
+   Existing cache rows from Stage 6 have no dependencies, so the first question
+   that used one will be a fresh answer (one Gemini call) and will then be
+   cached with dependencies.
+2. In Swagger UI, use `GET /documents` to see your stored documents and copy a
+   `document_id`.
+3. Ask a question once (for example `"What does the policy say about
+   facilitation payments?"`, `top_k: 4`) and ask it again:
+   - first request: `"cache_hit": false`
+   - second request: `"cache_hit": true`, `"cache_hit_type": "exact"`
+   - a paraphrase above `SEMANTIC_CACHE_THRESHOLD`: `"cache_hit": true`,
+     `"cache_hit_type": "semantic"`, `cache_similarity` filled in.
+4. Test an update:
+   - In Swagger UI, expand **Documents**, click **PUT
+     `/documents/{document_id}`**, click **Try it out**, enter the document ID,
+     choose a replacement PDF, and click **Execute**.
+   - The response reports `chunk_count`, `reused_chunk_count`,
+     `replaced_chunk_count`, and `invalidated_cache_entries`.
+   - Replacing a document with its exact same PDF (same document ID) returns
+     `reused_chunk_count == chunk_count`, `replaced_chunk_count == 0`, and
+     `invalidated_cache_entries == 0`; cached answers for that document still
+     hit.
+   - Replacing it with a PDF that changes one page should keep unchanged chunks
+     and invalidate only cache entries that depended on the changed/removed
+     chunks. Questions about unchanged chunks still hit; questions about the
+     changed chunk miss once, call Gemini, and are cached again with fresh
+     dependencies.
+5. Test a delete:
+   - Use `DELETE /documents/{document_id}` in Swagger UI (or
+     `curl.exe -X DELETE "http://127.0.0.1:8000/documents/<document_id>"`).
+   - The response shows `deleted: true` and `invalidated_cache_entries`.
+   - `GET /documents` no longer lists the document, its PDF is gone from
+     `data/uploads/`, and questions that relied on it miss and generate fresh
+     answers instead of returning stale cached ones.
+6. To verify freshness protection directly, ask a question, change the text of
+   one dependent chunk in `data/app.db`, and ask the same or a paraphrased
+   question again: the old entry is rejected and regenerated.
+
+There is still no manual cache-clear endpoint; use the document update/delete
+endpoints or remove `data/app.db` (which also removes indexed document metadata)
+when you intentionally want to reset everything.
+
+### 11.5 Limitations
+
+- Update replaces the whole PDF; there is no partial page-editing endpoint.
+- A chunk is considered unchanged only when its chunk index, page number, and
+  text hash all match. Reordering pages or moving text to another page is
+  treated as a changed chunk for cache purposes, which is the safe choice.
+- Only the chunks retrieved for the original answer are recorded as
+  dependencies. If Gemini did not cite a particular source, that source is
+  still checked because it was part of the grounding context sent to Gemini.
+- Like earlier stages, run the server as a single Uvicorn process; the FAISS
+  lock protects threads in one process, not multiple worker processes sharing
+  the same files.
+
+## 12. Setup on Windows
 
 The commands below are for **PowerShell**, run from the project root
 (`C:\MP2` in this workspace).
 
-### 11.1 Create and activate a virtual environment
+### 12.1 Create and activate a virtual environment
 
 ```powershell
 cd C:\MP2
@@ -746,7 +1004,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 Command Prompt (cmd.exe) users can run `.venv\Scripts\activate.bat` instead of
 the activation line above.
 
-### 11.2 Install dependencies
+### 12.2 Install dependencies
 
 ```powershell
 python -m pip install --upgrade pip
@@ -768,9 +1026,9 @@ The first upload or test run also downloads the embedding model (about 90 MB)
 into the Hugging Face cache; after that the model is loaded from the local
 cache.
 
-### 11.3 Create a local `.env` (required for question answering)
+### 12.3 Create a local `.env` (required for question answering)
 
-Stages 4 and 6 read the Gemini settings and semantic-cache threshold from
+Stages 4-7 read the Gemini settings and semantic-cache threshold from
 `C:\MP2\.env`. Copy the template and edit it:
 
 ```powershell
@@ -797,7 +1055,7 @@ SEMANTIC_CACHE_THRESHOLD=0.85
 - Without a valid key and model, uploads and `/health` still work, but
   `/questions/ask` returns `503`.
 
-### 11.4 Run the application
+### 12.4 Run the application
 
 For normal use, run without the auto-reloader:
 
@@ -821,7 +1079,7 @@ worker is starting; that comes from stopping the development reloader. For a
 clean run, and for demonstrations or interviews, use the command without
 `--reload`.
 
-### 11.5 Run the automated tests
+### 12.5 Run the automated tests
 
 ```powershell
 python -m pytest -v
@@ -831,7 +1089,7 @@ The semantic similarity tests use the real Sentence Transformer model. If it
 is not in the local Hugging Face cache yet, the first run downloads it; allow
 a few minutes for that first run.
 
-## 12. Test PDF upload through Swagger UI
+## 13. Test PDF upload through Swagger UI
 
 1. Start the server with `python -m uvicorn app.main:app`.
 2. Open <http://127.0.0.1:8000/docs>.
@@ -857,7 +1115,7 @@ curl.exe -X POST "http://127.0.0.1:8000/documents/upload" -F "file=@C:\path\to\p
 Do not use plain `curl` in PowerShell; it is an alias for a different command.
 Use `curl.exe` as shown.
 
-## 13. Test the health check
+## 14. Test the health check
 
 With the server running:
 
@@ -877,11 +1135,11 @@ Expected response:
 {"status":"ok"}
 ```
 
-## 14. Automated tests
+## 15. Automated tests
 
 `tests/conftest.py` redirects `data/uploads/`, `data/app.db`, and
 `data/faiss.index` to a temporary folder for every test, so the real `data/`
-folder is never touched. The suite currently has **88 tests** and covers:
+folder is never touched. The suite currently has **101 tests** and covers:
 
 - `test_document_upload.py` (Stages 2 and 5): `GET /health`; valid multi-page
   PDF extraction, character count, preview, and saved bytes; UUID-based storage
@@ -896,9 +1154,9 @@ folder is never touched. The suite currently has **88 tests** and covers:
   joined chunk lookups, duplicate-ID rollback, cascade deletion, file-hash
   lookup/backfill, and automatic migrations for `file_hash` and the Stage 6
   `question_embedding` cache column.
-- `test_vector_store.py` (Stage 3): adding and searching vectors in FAISS,
-  ordering by similarity, appending to a saved index, dimension mismatch
-  errors, and invalid input handling.
+- `test_vector_store.py` (Stages 3 and 7): adding and searching vectors in
+  FAISS, ordering by similarity, appending to a saved index, removing and
+  updating vectors, dimension mismatch errors, and invalid input handling.
 - `test_indexing.py` (Stage 3): the upload route chunks, embeds, and stores a
   PDF in both SQLite and FAISS; long pages produce multiple chunks; blank PDFs
   are recorded without chunks; multiple documents share one index; embedding
@@ -927,11 +1185,20 @@ folder is never touched. The suite currently has **88 tests** and covers:
   cache rows without embeddings are backfilled; semantic lookup failures and
   incompatible embeddings fall back safely; threshold settings parse with a
   safe default.
+- `test_context_aware_cache.py` (Stage 7): fresh answers save chunk
+  dependencies; exact and semantic hits are rejected when a source chunk hash
+  changes; document updates reuse unchanged chunk IDs and invalidate only
+  affected cache entries; an answer depending on several chunks is invalidated
+  if any one changes; updating with identical content invalidates nothing;
+  deletes remove only the target document, file, vectors, and dependent cache
+  entries; legacy dependency-less cache rows are regenerated; update/delete
+  `404`/duplicate/invalid-file errors are handled; a failed vector update rolls
+  back database and cache changes and removes the new PDF file.
 
-## 15. Evaluation plan
+## 16. Evaluation plan
 
-Once Stage 7 adds the context-aware variant and the evaluation switches are in
-place, the four system variants will be compared using actual experiments:
+With the context-aware variant implemented through Stage 7, the evaluation
+stage will compare the four system variants using actual experiments:
 
 1. Normal RAG without caching.
 2. Exact-match caching.
@@ -943,7 +1210,7 @@ response latency, stale-answer rate, unnecessary invalidations, answer
 correctness, token usage, and estimated API cost. No performance numbers are
 claimed yet because none of these experiments has been run.
 
-## 16. Troubleshooting
+## 17. Troubleshooting
 
 ### Pylance says `Import "fastapi" could not be resolved`
 
@@ -990,8 +1257,9 @@ python -m uvicorn app.main:app --reload --reload-dir app
 The PDF's exact bytes match a document already indexed in `data/app.db`.
 Renaming the file does not bypass this check; upload a different document.
 Documents uploaded before duplicate detection existed are hashed automatically
-from their stored file. Earlier duplicate uploads that are already in the
-database are not deleted automatically.
+from their stored file. Earlier duplicate uploads already in the database are
+not deleted automatically; remove an unwanted one with
+`DELETE /documents/{document_id}` if needed.
 
 ### The first upload is slow or returns "The PDF could not be indexed for search"
 
@@ -1040,14 +1308,28 @@ expect should match still misses, lower `SEMANTIC_CACHE_THRESHOLD` and retry.
 
 ### A cached answer is outdated after changing a document
 
-This is the known limitation of the conventional Stage 6 semantic cache: it
-checks question similarity but not whether supporting chunks changed. Document
-update/delete endpoints and automatic invalidation are added in Stage 7. Until
-then, avoid reusing stale cached entries after changing documents (there is no
-cache-clear endpoint yet).
+Stage 7 validates each cached answer against the saved source chunk hashes and
+invalidates affected entries on `PUT`/`DELETE`. If you changed the document
+through the API, the affected entries should already be gone. Cache rows from
+before Stage 7 have no dependencies and are regenerated once on first use. If
+you edited `data/app.db` directly, use a `PUT` with the corrected PDF or reset
+local runtime data (`data/app.db`, `data/faiss.index`, and `data/uploads/`)
+when you intentionally want a clean start. There is no separate cache-clear
+endpoint.
+
+### `PUT /documents/{document_id}` returns `404` or `500`
+
+- `404` means the document ID is not in `data/app.db`; check it with
+  `GET /documents`.
+- `409` on update means the replacement PDF's bytes match a different stored
+  document. Replacing a document with its own current PDF bytes is allowed.
+- `500` during indexing means chunking, embedding, SQLite, or FAISS failed. The
+  update transaction is rolled back, the newly saved file is removed, and the
+  old document, PDF file, and cached answers remain unchanged. Check the server
+  console for the logged error.
 
 ### `ImportError` or `ModuleNotFoundError` for `faiss`, `sentence_transformers`, or `google.genai`
 
-Run the install command from section 11.2 using the project's virtual
+Run the install command from section 12.2 using the project's virtual
 environment, then confirm that VS Code / Pylance uses
 `C:\MP2\.venv\Scripts\python.exe` (see the Pylance section above).

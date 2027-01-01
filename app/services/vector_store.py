@@ -102,6 +102,69 @@ def add_embeddings(chunk_ids: list[int], embeddings: np.ndarray) -> None:
             raise VectorStoreError("The FAISS index could not be updated.") from exc
 
 
+def remove_embeddings(chunk_ids: list[int]) -> None:
+    """Remove vectors for the given SQLite chunk IDs from the saved index."""
+    if not chunk_ids:
+        return
+
+    ids = np.asarray(chunk_ids, dtype=np.int64)
+
+    with _index_lock:
+        try:
+            index = _load_index()
+            if index is None:
+                return
+            index.remove_ids(ids)
+            _write_index(index)
+        except VectorStoreError:
+            raise
+        except Exception as exc:
+            raise VectorStoreError("The FAISS index could not be updated.") from exc
+
+
+def update_embeddings(
+    remove_ids: list[int],
+    add_ids: list[int],
+    embeddings: np.ndarray | None = None,
+) -> None:
+    """Remove old vectors and add new ones in one atomic index write."""
+    vectors = None
+    if embeddings is not None:
+        vectors = np.ascontiguousarray(embeddings, dtype=np.float32)
+        if vectors.ndim != 2:
+            raise VectorStoreError("Embeddings must be a 2-D array.")
+        if vectors.shape[0] != len(add_ids):
+            raise VectorStoreError(
+                "The number of embeddings must match the number of chunk IDs."
+            )
+    elif add_ids:
+        raise VectorStoreError("Embeddings are required for new chunk IDs.")
+
+    with _index_lock:
+        try:
+            if vectors is not None:
+                index = _load_index(dimension=int(vectors.shape[1]))
+            else:
+                index = _load_index()
+            if index is None:
+                if not add_ids:
+                    return
+                raise VectorStoreError("The FAISS index could not be created.")
+
+            if remove_ids:
+                index.remove_ids(np.asarray(remove_ids, dtype=np.int64))
+            if add_ids:
+                index.add_with_ids(
+                    vectors,
+                    np.asarray(add_ids, dtype=np.int64),
+                )
+            _write_index(index)
+        except VectorStoreError:
+            raise
+        except Exception as exc:
+            raise VectorStoreError("The FAISS index could not be updated.") from exc
+
+
 def search_embeddings(
     query_embedding: np.ndarray,
     top_k: int,

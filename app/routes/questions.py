@@ -1,4 +1,4 @@
-"""HTTP route for question answering with exact and semantic caching."""
+"""HTTP route for question answering with context-aware semantic caching."""
 
 from typing import Literal
 

@@ -16,7 +16,12 @@ from pypdf import PdfReader
 from pypdf.errors import FileNotDecryptedError
 
 from app import database
-from app.services.indexing_service import IndexingError, index_document
+from app.services.indexing_service import (
+    IndexingError,
+    index_document,
+    remove_chunks_from_index,
+    update_document as update_indexed_document,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -168,18 +173,13 @@ def _save_pdf(document_id: str, pdf_bytes: bytes) -> None:
         ) from exc
 
 
-def save_and_extract_pdf(
+def _prepare_pdf(
     pdf_bytes: bytes,
     original_filename: str | None,
     content_type: str | None,
-) -> dict[str, str | int]:
-    """Validate a PDF, store it under a new UUID, and index its text.
-
-    Validation and text extraction happen before saving, so an invalid,
-    corrupted, or password-protected file is not left in data/uploads.
-    If chunking or embedding the text for search fails afterwards, the saved
-    file is removed again so a failed upload leaves nothing behind.
-    """
+    exclude_document_id: str | None = None,
+) -> tuple[str, str, list[str], int, int, str]:
+    """Validate, de-duplicate, and extract a PDF before it is saved."""
     display_filename = _get_display_filename(original_filename)
 
     # 1. Check the filename extension.
@@ -219,7 +219,10 @@ def save_and_extract_pdf(
         # first upload; it is created later when the document is indexed.
         if database.DATABASE_PATH.exists():
             _backfill_missing_document_hashes()
-            existing_document = database.get_document_by_file_hash(file_hash)
+            existing_document = database.get_document_by_file_hash(
+                file_hash,
+                exclude_document_id=exclude_document_id,
+            )
     except Exception as exc:
         logger.exception("Duplicate document check failed")
         raise DocumentProcessingError(
@@ -234,12 +237,55 @@ def save_and_extract_pdf(
     page_texts = extract_pdf_pages(pdf_bytes)
     page_count, character_count, preview = _summarize_pages(page_texts)
 
-    # 8. Save the file under a server-generated ID, never the original filename.
+    return (
+        display_filename,
+        file_hash,
+        page_texts,
+        page_count,
+        character_count,
+        preview,
+    )
+
+
+def _delete_stored_file(stored_filename: str) -> None:
+    """Delete one previously stored PDF, ignoring file-system errors."""
+    if not stored_filename or Path(stored_filename).name != stored_filename:
+        logger.error("Refusing to delete an unsafe stored filename: %r", stored_filename)
+        return
+    path = UPLOAD_DIRECTORY / stored_filename
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        logger.exception("Could not delete stored PDF %s", stored_filename)
+
+
+def save_and_extract_pdf(
+    pdf_bytes: bytes,
+    original_filename: str | None,
+    content_type: str | None,
+) -> dict[str, str | int]:
+    """Validate a PDF, store it under a new UUID, and index its text.
+
+    Validation and text extraction happen before saving, so an invalid,
+    corrupted, or password-protected file is not left in data/uploads.
+    If chunking or embedding the text for search fails afterwards, the saved
+    file is removed again so a failed upload leaves nothing behind.
+    """
+    (
+        display_filename,
+        file_hash,
+        page_texts,
+        page_count,
+        character_count,
+        preview,
+    ) = _prepare_pdf(pdf_bytes, original_filename, content_type)
+
+    # Save the file under a server-generated ID, never the original filename.
     document_id = str(uuid4())
     stored_filename = f"{document_id}.pdf"
     _save_pdf(document_id, pdf_bytes)
 
-    # 9. Chunk, embed, and store the text in SQLite and FAISS.
+    # Chunk, embed, and store the text in SQLite and FAISS.
     try:
         index_document(
             document_id=document_id,
@@ -269,4 +315,137 @@ def save_and_extract_pdf(
         "page_count": page_count,
         "extracted_character_count": character_count,
         "extracted_text_preview": preview,
+    }
+
+
+def list_stored_documents() -> list[dict[str, str | int]]:
+    """Return all uploaded documents with their current chunk counts."""
+    try:
+        return database.list_documents()
+    except Exception as exc:
+        logger.exception("Listing documents failed")
+        raise DocumentProcessingError(
+            500,
+            "The uploaded documents could not be listed. Please try again.",
+        ) from exc
+
+
+def update_pdf(
+    document_id: str,
+    pdf_bytes: bytes,
+    original_filename: str | None,
+    content_type: str | None,
+) -> dict[str, str | int]:
+    """Validate and replace an existing document's PDF and indexed chunks."""
+    try:
+        existing_document = database.get_document(document_id)
+    except Exception as exc:
+        logger.exception("Reading document %s failed", document_id)
+        raise DocumentProcessingError(
+            500,
+            "The document could not be read. Please try again.",
+        ) from exc
+    if existing_document is None:
+        raise DocumentProcessingError(404, "Document not found.")
+
+    (
+        display_filename,
+        file_hash,
+        page_texts,
+        page_count,
+        character_count,
+        preview,
+    ) = _prepare_pdf(
+        pdf_bytes,
+        original_filename,
+        content_type,
+        exclude_document_id=document_id,
+    )
+
+    # Keep the old file untouched until the new content has been indexed.
+    new_storage_id = str(uuid4())
+    new_stored_filename = f"{new_storage_id}.pdf"
+    _save_pdf(new_storage_id, pdf_bytes)
+
+    try:
+        stats = update_indexed_document(
+            document_id=document_id,
+            original_filename=display_filename,
+            stored_filename=new_stored_filename,
+            page_count=page_count,
+            character_count=character_count,
+            page_texts=page_texts,
+            file_hash=file_hash,
+        )
+    except IndexingError as exc:
+        logger.exception("Updating indexed document %s failed", document_id)
+        _delete_stored_file(new_stored_filename)
+        raise DocumentProcessingError(
+            500,
+            "The PDF could not be indexed for search. Please try again.",
+        ) from exc
+
+    old_stored_filename = str(existing_document["stored_filename"])
+    if old_stored_filename != new_stored_filename:
+        _delete_stored_file(old_stored_filename)
+
+    return {
+        "document_id": document_id,
+        "original_filename": display_filename,
+        "page_count": page_count,
+        "extracted_character_count": character_count,
+        "extracted_text_preview": preview,
+        "chunk_count": stats["chunk_count"],
+        "reused_chunk_count": stats["reused_chunk_count"],
+        "replaced_chunk_count": stats["replaced_chunk_count"],
+        "invalidated_cache_entries": stats["invalidated_cache_entries"],
+    }
+
+
+def delete_pdf(document_id: str) -> dict[str, str | int | bool]:
+    """Delete a document, its indexed chunks, its file, and affected cache entries."""
+    try:
+        existing_document = database.get_document(document_id)
+    except Exception as exc:
+        logger.exception("Reading document %s failed", document_id)
+        raise DocumentProcessingError(
+            500,
+            "The document could not be read. Please try again.",
+        ) from exc
+    if existing_document is None:
+        raise DocumentProcessingError(404, "Document not found.")
+
+    try:
+        chunks = database.get_document_chunks(document_id)
+    except Exception as exc:
+        logger.exception("Reading chunks for document %s failed", document_id)
+        raise DocumentProcessingError(
+            500,
+            "The document could not be deleted. Please try again.",
+        ) from exc
+    chunk_ids = [int(chunk["chunk_id"]) for chunk in chunks]
+
+    try:
+        invalidated_count = database.delete_document(document_id)
+    except Exception as exc:
+        logger.exception("Deleting document %s failed", document_id)
+        raise DocumentProcessingError(
+            500,
+            "The document could not be deleted. Please try again.",
+        ) from exc
+
+    # The database rows are gone, so leftover FAISS vectors are ignored by
+    # search. Removing them is best-effort cleanup.
+    try:
+        remove_chunks_from_index(chunk_ids)
+    except IndexingError:
+        logger.exception("Could not remove document %s vectors from FAISS", document_id)
+
+    _delete_stored_file(str(existing_document["stored_filename"]))
+
+    return {
+        "document_id": document_id,
+        "original_filename": str(existing_document["original_filename"]),
+        "deleted": True,
+        "invalidated_cache_entries": invalidated_count,
     }

@@ -1,4 +1,4 @@
-"""HTTP routes for PDF document uploads."""
+"""HTTP routes for PDF document uploads, listing, updates, and deletion."""
 
 from fastapi import APIRouter, File, HTTPException, UploadFile, status
 from pydantic import BaseModel
@@ -7,7 +7,10 @@ from app.services.document_service import (
     MAX_UPLOAD_SIZE_BYTES,
     MAX_UPLOAD_SIZE_MB,
     DocumentProcessingError,
+    delete_pdf,
+    list_stored_documents,
     save_and_extract_pdf,
+    update_pdf,
 )
 
 router = APIRouter(prefix="/documents", tags=["Documents"])
@@ -23,6 +26,40 @@ class DocumentUploadResponse(BaseModel):
     page_count: int
     extracted_character_count: int
     extracted_text_preview: str
+
+
+class DocumentSummary(BaseModel):
+    """Stored document metadata returned by GET /documents."""
+
+    document_id: str
+    original_filename: str
+    page_count: int
+    character_count: int
+    uploaded_at: str
+    chunk_count: int
+
+
+class DocumentUpdateResponse(BaseModel):
+    """Summary returned after replacing an existing document's PDF."""
+
+    document_id: str
+    original_filename: str
+    page_count: int
+    extracted_character_count: int
+    extracted_text_preview: str
+    chunk_count: int
+    reused_chunk_count: int
+    replaced_chunk_count: int
+    invalidated_cache_entries: int
+
+
+class DocumentDeleteResponse(BaseModel):
+    """Summary returned after deleting a document."""
+
+    document_id: str
+    original_filename: str
+    deleted: bool
+    invalidated_cache_entries: int
 
 
 async def _read_within_limit(upload: UploadFile) -> bytes:
@@ -73,3 +110,57 @@ async def upload_document(file: UploadFile = File(...)) -> DocumentUploadRespons
         await file.close()
 
     return DocumentUploadResponse(**result)
+
+
+@router.get(
+    "",
+    response_model=list[DocumentSummary],
+    summary="List uploaded documents with chunk counts",
+)
+def list_documents() -> list[DocumentSummary]:
+    """Return stored documents so their IDs can be used for update or delete."""
+    try:
+        documents = list_stored_documents()
+    except DocumentProcessingError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    return [DocumentSummary(**document) for document in documents]
+
+
+@router.put(
+    "/{document_id}",
+    response_model=DocumentUpdateResponse,
+    summary="Replace an existing PDF and re-index its changed chunks",
+)
+async def replace_document(
+    document_id: str,
+    file: UploadFile = File(...),
+) -> DocumentUpdateResponse:
+    """Replace a document's PDF, keeping unchanged chunks and valid caches."""
+    try:
+        pdf_bytes = await _read_within_limit(file)
+        result = update_pdf(
+            document_id=document_id,
+            pdf_bytes=pdf_bytes,
+            original_filename=file.filename,
+            content_type=file.content_type,
+        )
+    except DocumentProcessingError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    finally:
+        await file.close()
+
+    return DocumentUpdateResponse(**result)
+
+
+@router.delete(
+    "/{document_id}",
+    response_model=DocumentDeleteResponse,
+    summary="Delete a PDF and invalidate cache entries that depend on it",
+)
+def delete_document(document_id: str) -> DocumentDeleteResponse:
+    """Delete a document and only the cached answers that depend on its chunks."""
+    try:
+        result = delete_pdf(document_id)
+    except DocumentProcessingError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    return DocumentDeleteResponse(**result)
