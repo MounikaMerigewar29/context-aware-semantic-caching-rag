@@ -42,6 +42,7 @@ class AskResponse(BaseModel):
     sources: list[SourceReference]
     model: str | None
     usage: TokenUsage | None
+    cache_hit: bool
 
 
 @router.post(

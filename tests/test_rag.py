@@ -44,7 +44,15 @@ def make_fake_embed_texts():
 
 @pytest.fixture
 def fake_embedder(monkeypatch):
-    monkeypatch.setattr(embeddings, "embed_texts", make_fake_embed_texts())
+    calls = []
+    fake_embed_texts = make_fake_embed_texts()
+
+    def counting_embed_texts(texts: list[str]) -> np.ndarray:
+        calls.append(list(texts))
+        return fake_embed_texts(texts)
+
+    monkeypatch.setattr(embeddings, "embed_texts", counting_embed_texts)
+    return calls
 
 
 @pytest.fixture
@@ -97,6 +105,7 @@ def test_ask_returns_grounded_answer_and_source_references(
         "output_tokens": 12,
         "total_tokens": 132,
     }
+    assert data["cache_hit"] is False
 
     # Three chunks were uploaded, and default top_k=4 returns all three.
     assert len(data["sources"]) == 3
@@ -157,6 +166,7 @@ def test_ask_respects_top_k_and_deduplicates_identical_chunks(
         },
     )
     assert one_source.status_code == 200
+    assert one_source.json()["cache_hit"] is False
     assert len(one_source.json()["sources"]) == 1
     assert one_source.json()["sources"][0]["page_number"] == 1
 
@@ -181,6 +191,7 @@ def test_ask_without_indexed_documents_returns_message_without_gemini(
         "sources": [],
         "model": None,
         "usage": None,
+        "cache_hit": False,
     }
 
 

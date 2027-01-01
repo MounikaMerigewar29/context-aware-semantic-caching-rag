@@ -7,10 +7,11 @@ The basic RAG flow is:
 4. Return the answer together with the source details for the chunks sent.
 """
 
+import json
 import logging
 from typing import Any
 
-from app import config
+from app import config, database
 from app.services import indexing_service
 from app.services.indexing_service import IndexingError
 
@@ -39,6 +40,71 @@ class RagError(Exception):
         super().__init__(detail)
         self.status_code = status_code
         self.detail = detail
+
+
+def normalize_question(question: str) -> str:
+    """Normalize case and whitespace for exact-match cache lookups."""
+    return " ".join(question.strip().lower().split())
+
+
+def _read_cached_answer(
+    normalized_question: str,
+    top_k: int,
+) -> dict[str, Any] | None:
+    """Return a usable cached answer, or None when the cache cannot be used."""
+    try:
+        entry = database.get_exact_cache_entry(normalized_question, top_k)
+    except Exception:
+        logger.exception("Exact cache lookup failed")
+        return None
+
+    if entry is None:
+        return None
+
+    try:
+        sources = json.loads(entry["sources_json"])
+    except (TypeError, ValueError):
+        logger.exception("Cached sources could not be read")
+        return None
+
+    if not isinstance(sources, list):
+        logger.error("Cached sources are not a list")
+        return None
+
+    return {
+        "answer": entry["answer"],
+        "sources": sources,
+        "model": entry["model"],
+        "usage": {
+            "input_tokens": entry["input_tokens"],
+            "output_tokens": entry["output_tokens"],
+            "total_tokens": entry["total_tokens"],
+        },
+    }
+
+
+def _store_cached_answer(
+    normalized_question: str,
+    top_k: int,
+    question: str,
+    answer: str,
+    sources: list[dict[str, str | int | float]],
+    model: str,
+    usage: dict[str, int | None],
+) -> None:
+    """Save an answer for later exact-match questions; failures are only logged."""
+    try:
+        database.save_exact_cache_entry(
+            normalized_question=normalized_question,
+            top_k=top_k,
+            question=question,
+            answer=answer,
+            sources=sources,
+            model=model,
+            usage=usage,
+        )
+    except Exception:
+        logger.exception("Saving exact cache entry failed")
 
 
 def _retrieve_chunks(question: str, top_k: int) -> list[dict[str, str | int | float]]:
@@ -155,15 +221,30 @@ def answer_question(
     if top_k <= 0 or top_k > MAX_TOP_K:
         raise RagError(422, f"top_k must be between 1 and {MAX_TOP_K}.")
 
+    normalized_question = normalize_question(cleaned_question)
+    cached = _read_cached_answer(normalized_question, top_k)
+    if cached is not None:
+        return {
+            "question": cleaned_question,
+            "answer": cached["answer"],
+            "sources": cached["sources"],
+            "model": cached["model"],
+            "usage": cached["usage"],
+            "cache_hit": True,
+        }
+
     chunks = _retrieve_chunks(cleaned_question, top_k)
 
     if not chunks:
+        # Do not cache this message: after a PDF is uploaded, the same question
+        # should be allowed to search the new documents.
         return {
             "question": cleaned_question,
             "answer": NO_CONTEXT_ANSWER,
             "sources": [],
             "model": None,
             "usage": None,
+            "cache_hit": False,
         }
 
     prompt = build_prompt(cleaned_question, chunks)
@@ -182,10 +263,21 @@ def answer_question(
             }
         )
 
-    return {
+    result = {
         "question": cleaned_question,
         "answer": answer,
         "sources": sources,
         "model": model,
         "usage": usage,
+        "cache_hit": False,
     }
+    _store_cached_answer(
+        normalized_question=normalized_question,
+        top_k=top_k,
+        question=cleaned_question,
+        answer=answer,
+        sources=sources,
+        model=model,
+        usage=usage,
+    )
+    return result

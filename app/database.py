@@ -5,8 +5,10 @@ kept in the FAISS index (see ``app/services/vector_store.py``); a chunk's
 SQLite ``id`` is also the ID used inside that FAISS index.
 """
 
+import json
 import sqlite3
 from contextlib import closing
+from datetime import datetime, timezone
 
 from app.config import DATA_DIRECTORY
 from app.services.chunking import TextChunk
@@ -41,6 +43,21 @@ SCHEMA_STATEMENTS = (
     """
     CREATE INDEX IF NOT EXISTS idx_chunks_document_id
     ON chunks (document_id)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS exact_cache (
+        normalized_question TEXT NOT NULL,
+        top_k INTEGER NOT NULL,
+        question TEXT NOT NULL,
+        answer TEXT NOT NULL,
+        sources_json TEXT NOT NULL,
+        model TEXT NOT NULL,
+        input_tokens INTEGER,
+        output_tokens INTEGER,
+        total_tokens INTEGER,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (normalized_question, top_k)
+    )
     """,
 )
 
@@ -196,3 +213,61 @@ def get_chunks_by_ids(chunk_ids: list[int]) -> dict[int, dict[str, str | int]]:
         ).fetchall()
 
     return {int(row["chunk_id"]): dict(row) for row in rows}
+
+
+def get_exact_cache_entry(
+    normalized_question: str,
+    top_k: int,
+) -> dict[str, str | int | None] | None:
+    """Return a saved exact-match cache entry, or None when it is not stored."""
+    initialize_database()
+
+    with closing(get_connection()) as connection:
+        row = connection.execute(
+            """
+            SELECT normalized_question, top_k, question, answer, sources_json,
+                   model, input_tokens, output_tokens, total_tokens, created_at
+            FROM exact_cache
+            WHERE normalized_question = ? AND top_k = ?
+            """,
+            (normalized_question, top_k),
+        ).fetchone()
+
+    return dict(row) if row is not None else None
+
+
+def save_exact_cache_entry(
+    normalized_question: str,
+    top_k: int,
+    question: str,
+    answer: str,
+    sources: list[dict[str, str | int | float]],
+    model: str,
+    usage: dict[str, int | None],
+) -> None:
+    """Insert or replace one exact-match cache entry."""
+    initialize_database()
+
+    with closing(get_connection()) as connection:
+        with connection:
+            connection.execute(
+                """
+                INSERT OR REPLACE INTO exact_cache (
+                    normalized_question, top_k, question, answer, sources_json,
+                    model, input_tokens, output_tokens, total_tokens, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    normalized_question,
+                    top_k,
+                    question,
+                    answer,
+                    json.dumps(sources, ensure_ascii=False),
+                    model,
+                    usage.get("input_tokens"),
+                    usage.get("output_tokens"),
+                    usage.get("total_tokens"),
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )

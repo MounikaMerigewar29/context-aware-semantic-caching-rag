@@ -4,12 +4,13 @@ A RAG-based document question-answering system that reuses answers to
 semantically similar questions **only when the document chunks supporting those
 answers are still current**.
 
-> **Project status: Stage 4 (Basic RAG) is complete.**
+> **Project status: Stage 5 (Exact-match caching) is complete.**
 > The application validates an uploaded PDF, extracts its text with pypdf,
 > splits each page into overlapping chunks, creates embeddings with Sentence
 > Transformers, stores document and chunk metadata in SQLite, adds the chunk
 > vectors to a FAISS index, and answers questions by retrieving relevant chunks
-> and sending them to Gemini with source references. Semantic caching,
+> and sending them to Gemini with source references. Repeated identical
+> questions are now served from an exact-match SQLite cache. Semantic caching,
 > dependency tracking, invalidation, evaluation, and the frontend are still
 > planned.
 
@@ -101,9 +102,19 @@ Stage 4: Client -> POST /questions/ask {"question": "..."}
                         -> embed question, search FAISS, read chunk rows from SQLite
                    -> build numbered [Source N] prompt and call Gemini
               <- 200 JSON answer with source references and token usage
+
+Stage 5: before Stage 4 retrieval on POST /questions/ask
+              -> app/services/rag.py
+                   -> normalize question: trim, lowercase, collapse whitespace
+                   -> app/database.py
+                        -> look up (normalized_question, top_k) in exact_cache
+              <- cache hit: 200 saved answer + sources with cache_hit true
+                 (no embedding, no FAISS/SQLite chunk retrieval, no Gemini)
+              <- cache miss: run Stage 4, save answer in exact_cache,
+                 return 200 with cache_hit false
 ```
 
-### Full question-answering flow with caching (planned)
+### Full semantic caching flow (Stages 6-7, planned)
 
 ```text
 User interface
@@ -119,8 +130,10 @@ User interface
                            -> return the fresh answer
 ```
 
-Stage 4 implements the right-hand "no valid entry" branch only. Every question
-goes through retrieval and Gemini; caching starts in Stage 5.
+Stage 4 implemented the right-hand "no valid entry" branch. Stage 5 adds an
+exact-match cache in front of it, but a paraphrase or phrase with different
+punctuation still misses. Similarity matching and source freshness checks are
+added in Stages 6-7.
 
 ### Document update/delete flow (planned)
 
@@ -145,7 +158,7 @@ User updates or deletes a document
 | pytest + httpx2 | Automated API tests through FastAPI's test client | In use |
 | Sentence Transformers (`sentence-transformers`) | Text embeddings for chunks and search queries | In use (Stage 3) |
 | FAISS (`faiss-cpu`) | Similarity search over chunk embeddings | In use (Stage 3) |
-| SQLite (Python `sqlite3`) | Document and chunk metadata; later cache entries, dependencies, logs | In use (Stage 3: documents and chunks) |
+| SQLite (Python `sqlite3`) | Document, chunk, and exact-match cache data; later semantic cache entries, dependencies, logs | In use (Stages 3-5: documents, chunks, exact_cache) |
 | python-dotenv | Loads Gemini settings from the local `.env` file | In use (Stage 4) |
 | Google Gen AI SDK (`google-genai`) | Calls the Gemini API for grounded answer generation | In use (Stage 4) |
 | HTML, CSS, JavaScript | Browser interface | Planned |
@@ -156,7 +169,7 @@ other packages it needs), `faiss-cpu`, `python-dotenv`, and `google-genai`.
 Test-only dependencies are `pytest` and `httpx2`. The remaining technologies
 will be added when the stage that needs them is implemented.
 
-## 5. Current folder structure (Stage 4)
+## 5. Current folder structure (Stage 5)
 
 ```text
 MP2/
@@ -164,7 +177,7 @@ MP2/
 │   ├── __init__.py                 # Marks app/ as a Python package
 │   ├── main.py                     # FastAPI app, router registration, GET /health
 │   ├── config.py                   # Paths plus Gemini settings loaded from .env
-│   ├── database.py                 # SQLite setup and document/chunk queries
+│   ├── database.py                 # SQLite setup for documents, chunks, exact cache
 │   ├── routes/
 │   │   ├── __init__.py             # Marks routes/ as a Python package
 │   │   ├── documents.py            # POST /documents/upload and upload reading
@@ -176,7 +189,7 @@ MP2/
 │       ├── embeddings.py           # Sentence Transformer model wrapper
 │       ├── indexing_service.py     # Indexes uploads and searches similar chunks
 │       ├── vector_store.py         # FAISS index persistence and search
-│       └── rag.py                  # Retrieval, Gemini prompt, grounded answer, sources
+│       └── rag.py                  # Exact-match cache, retrieval, Gemini prompt, sources
 ├── tests/
 │   ├── __init__.py                 # Marks tests/ as a Python package
 │   ├── conftest.py                 # Isolates uploads, SQLite, and FAISS for every test
@@ -185,6 +198,7 @@ MP2/
 │   ├── test_database.py            # SQLite save, lookup, rollback, cascade delete
 │   ├── test_document_upload.py     # Stage 2 API tests for success and error cases
 │   ├── test_embeddings_and_similarity.py  # Real model and semantic search tests
+│   ├── test_exact_cache.py         # Stage 5 exact-match cache hit/miss behavior
 │   ├── test_indexing.py            # Upload -> chunks -> SQLite -> FAISS wiring
 │   ├── test_rag.py                 # Stage 4 ask endpoint with mocked Gemini
 │   └── test_vector_store.py        # FAISS add, search, persistence, errors
@@ -375,20 +389,21 @@ Folders and files will be added only when the stage that needs them is
 implemented:
 
 ```text
-app/services/semantic_cache.py # Stages 5-7: cache lookup, validation, storage
+app/services/semantic_cache.py # Stages 6-7: semantic cache lookup, validation, storage
 app/services/invalidation.py   # Stage 7: find and invalidate affected cache entries
 frontend/                      # Stage 9: index.html, styles.css, app.js
 ```
 
-The cache tables, document update/delete routes, evaluation scripts, and
-frontend are not part of the current stage.
+The exact_cache table is implemented in `app/database.py` and `app/services/rag.py`.
+Semantic cache tables, document update/delete routes, evaluation scripts, and
+the frontend are not part of the current stage.
 
 ## 8. Stage 4: Basic RAG question answering
 
-Stage 4 adds one endpoint that accepts a question, retrieves relevant chunks
-from the indexed documents, and asks Gemini for an answer grounded in those
-chunks. There is **no cache yet**: every question that matches indexed chunks
-calls Gemini.
+Stage 4 introduced the question endpoint that retrieves relevant chunks from
+the indexed documents and asks Gemini for an answer grounded in those chunks.
+Stage 5 now checks an exact-match cache first (section 9); the flow below
+describes how a fresh answer is produced on the first ask or a cache miss.
 
 ### `POST /questions/ask`
 
@@ -427,11 +442,12 @@ Success returns HTTP **200 OK**. Example response (values are illustrative):
     "input_tokens": 455,
     "output_tokens": 169,
     "total_tokens": 624
-  }
+  },
+  "cache_hit": false
 }
 ```
 
-How the answer is produced (`app/services/rag.py`):
+How a fresh answer is produced (`app/services/rag.py`):
 
 1. The question is trimmed and embedded with the same Sentence Transformer
    model used for chunks.
@@ -447,9 +463,10 @@ How the answer is produced (`app/services/rag.py`):
 6. The response lists every chunk sent to Gemini in `sources`, in the same
    `[Source N]` order. An answer may cite only a subset of those sources.
 
-If no chunks are indexed, the endpoint returns HTTP 200 with the fixed answer
-`I could not find relevant information in the uploaded documents.`, empty
-`sources`, and `null` for `model` and `usage`; Gemini is not called.
+If no chunks are indexed, the endpoint returns HTTP 200 with `cache_hit: false`,
+the fixed answer `I could not find relevant information in the uploaded
+documents.`, empty `sources`, and `null` for `model` and `usage`; Gemini is not
+called and this message is not cached.
 
 ### Error responses
 
@@ -466,9 +483,9 @@ returned in a response.
 ### Test the question endpoint
 
 1. Make sure `.env` contains your real `GEMINI_API_KEY` and `GEMINI_MODEL`
-   (see section 9.3).
+   (see section 10.3).
 2. Start the server with `python -m uvicorn app.main:app`.
-3. Upload a PDF through Swagger UI or `curl.exe` (section 10).
+3. Upload a PDF through Swagger UI or `curl.exe` (section 11).
 4. Call the endpoint from PowerShell:
 
 ```powershell
@@ -488,15 +505,84 @@ Or use Swagger UI at <http://127.0.0.1:8000/docs>: expand **Questions**, click
 **Execute**.
 
 The first question after starting the server loads the embedding model (about
-10-20 seconds). Later questions in the same process only embed the question,
-search FAISS, and call Gemini.
+10-20 seconds). Later new questions in the same process only embed the question,
+search FAISS, and call Gemini. Repeated exact questions are served from the
+Stage 5 cache.
 
-## 9. Setup on Windows
+## 9. Stage 5: Exact-match cache
+
+Stage 5 adds a simple cache in front of the Stage 4 RAG flow. It answers a
+repeat of the **same normalized question** without embedding, retrieval, or a
+Gemini call.
+
+### 9.1 How it works
+
+1. The trimmed question is normalized for lookup:
+   - trim leading/trailing spaces
+   - convert to lowercase
+   - collapse repeated internal whitespace
+2. The cache key is `(normalized_question, top_k)`. A different `top_k` is a
+   different cache entry because it requests a different amount of context.
+3. On a cache hit, the saved answer, sources, model, and token usage are
+   returned with `"cache_hit": true`.
+4. On a cache miss, the Stage 4 flow runs and the result is stored in SQLite
+   with `"cache_hit": false`.
+
+Normalization and cache decisions live in `app/services/rag.py`; SQLite
+lookup/save functions live in `app/database.py`.
+
+### 9.2 SQLite table
+
+`initialize_database()` adds the table automatically to `data/app.db`:
+
+```text
+exact_cache
+  normalized_question (primary key part), top_k (primary key part),
+  question, answer, sources_json, model,
+  input_tokens, output_tokens, total_tokens, created_at
+```
+
+`sources` is stored as JSON so a cache hit returns the same source references as
+the original answer whenever the server restarts.
+
+### 9.3 What is and is not cached
+
+- Cached: answers that came from Gemini after retrieving at least one chunk.
+- Not cached: the fixed no-documents message, so uploading a PDF after asking a
+  question still allows the same question to search the new document.
+- Case and spacing differences hit the cache:
+  `"What is the policy?"` and `"  WHAT is   the policy?  "` match.
+- Punctuation differences miss the cache:
+  `"What is the policy?"` and `"What is the policy"` are different.
+- Paraphrases miss the cache. Semantic matching arrives in Stage 6.
+- Document changes/deletions do not invalidate entries yet. Invalidation arrives
+  in Stage 7.
+- If reading or saving the cache fails, the request logs the error and falls
+  back to a fresh Stage 4 answer instead of failing the user's question.
+
+### 9.4 Test the cache
+
+1. Upload a PDF and ask a question once in Swagger UI:
+   - response has `"cache_hit": false`
+   - Gemini is called
+2. Click **Execute** again with the same body:
+   - response has `"cache_hit": true`
+   - answer, sources, model, and usage match the first response
+   - it returns immediately without another Gemini call
+3. Change only capitalization or add extra spaces inside the question and
+   Execute again: still `"cache_hit": true`.
+4. Remove the question mark or change `top_k`: `"cache_hit": false` and Gemini
+   is called again.
+
+The cache is stored in `data/app.db`, so it survives a server restart. There is
+no cache-clear endpoint yet.
+
+## 10. Setup on Windows
 
 The commands below are for **PowerShell**, run from the project root
 (`C:\MP2` in this workspace).
 
-### 9.1 Create and activate a virtual environment
+### 10.1 Create and activate a virtual environment
 
 ```powershell
 cd C:\MP2
@@ -515,7 +601,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 Command Prompt (cmd.exe) users can run `.venv\Scripts\activate.bat` instead of
 the activation line above.
 
-### 9.2 Install dependencies
+### 10.2 Install dependencies
 
 ```powershell
 python -m pip install --upgrade pip
@@ -537,10 +623,10 @@ The first upload or test run also downloads the embedding model (about 90 MB)
 into the Hugging Face cache; after that the model is loaded from the local
 cache.
 
-### 9.3 Create a local `.env` (required for Stage 4)
+### 10.3 Create a local `.env` (required for question answering)
 
-Stage 4 reads the Gemini settings from `C:\MP2\.env`. Copy the template and
-edit it:
+Stage 4 and later read the Gemini settings from `C:\MP2\.env`. Copy the
+template and edit it:
 
 ```powershell
 Copy-Item .env.example .env
@@ -565,7 +651,7 @@ GEMINI_MODEL=gemini-3.5-flash-lite
 - Without a valid key and model, uploads and `/health` still work, but
   `/questions/ask` returns `503`.
 
-### 9.4 Run the application
+### 10.4 Run the application
 
 For normal use, run without the auto-reloader:
 
@@ -589,7 +675,7 @@ worker is starting; that comes from stopping the development reloader. For a
 clean run, and for demonstrations or interviews, use the command without
 `--reload`.
 
-### 9.5 Run the automated tests
+### 10.5 Run the automated tests
 
 ```powershell
 python -m pytest -v
@@ -599,7 +685,7 @@ The semantic similarity tests use the real Sentence Transformer model. If it
 is not in the local Hugging Face cache yet, the first run downloads it; allow
 a few minutes for that first run.
 
-## 10. Test PDF upload through Swagger UI
+## 11. Test PDF upload through Swagger UI
 
 1. Start the server with `python -m uvicorn app.main:app`.
 2. Open <http://127.0.0.1:8000/docs>.
@@ -625,7 +711,7 @@ curl.exe -X POST "http://127.0.0.1:8000/documents/upload" -F "file=@C:\path\to\p
 Do not use plain `curl` in PowerShell; it is an alias for a different command.
 Use `curl.exe` as shown.
 
-## 11. Test the health check
+## 12. Test the health check
 
 With the server running:
 
@@ -645,11 +731,11 @@ Expected response:
 {"status":"ok"}
 ```
 
-## 12. Automated tests
+## 13. Automated tests
 
 `tests/conftest.py` redirects `data/uploads/`, `data/app.db`, and
 `data/faiss.index` to a temporary folder for every test, so the real `data/`
-folder is never touched. The suite currently has **63 tests** and covers:
+folder is never touched. The suite currently has **68 tests** and covers:
 
 - `test_document_upload.py` (Stage 2): `GET /health`; valid multi-page PDF
   extraction, character count, preview, and saved bytes; UUID-based storage and
@@ -678,8 +764,13 @@ folder is never touched. The suite currently has **63 tests** and covers:
   missing Gemini configuration (`503`), Gemini failures (`502`), and retrieval
   failures (`500`) to clear errors. Gemini and the embedder are faked here, so
   these tests need no API key or network access.
+- `test_exact_cache.py` (Stage 5): repeated questions use the cache without
+  retrieval or Gemini; case/whitespace normalization hits; punctuation and
+  `top_k` changes miss; the no-documents message is not cached; cache
+  read/write failures fall back to a fresh answer; cache entries are saved to
+  SQLite with sources and token usage.
 
-## 13. Evaluation plan
+## 14. Evaluation plan
 
 After the four system variants exist, they will be compared using actual
 experiments:
@@ -694,7 +785,7 @@ response latency, stale-answer rate, unnecessary invalidations, answer
 correctness, token usage, and estimated API cost. No performance numbers are
 claimed yet because none of these experiments has been run.
 
-## 14. Troubleshooting
+## 15. Troubleshooting
 
 ### Pylance says `Import "fastapi" could not be resolved`
 
@@ -770,8 +861,16 @@ that `data/app.db` and `data/faiss.index` exist and were created by uploads on
 this server, then try again. If the files were deleted or replaced, upload the
 PDF again to rebuild them.
 
+### A repeated question still shows `"cache_hit": false`
+
+Exact-match caching only hits when the normalized question and `top_k` are the
+same. Check for different punctuation, extra words, or a changed `top_k`.
+Case and extra whitespace are normalized automatically. Also confirm the
+question was answered from uploaded documents; the fixed no-documents message
+is intentionally not cached.
+
 ### `ImportError` or `ModuleNotFoundError` for `faiss`, `sentence_transformers`, or `google.genai`
 
-Run the install command from section 9.2 using the project's virtual
+Run the install command from section 10.2 using the project's virtual
 environment, then confirm that VS Code / Pylance uses
 `C:\MP2\.venv\Scripts\python.exe` (see the Pylance section above).
