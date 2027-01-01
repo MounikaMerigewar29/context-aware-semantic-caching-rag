@@ -1,8 +1,9 @@
 """Shared paths and settings loaded from the local ``.env`` file.
 
 The storage paths and embedding model still match the names in ``.env.example``
-as fixed constants in their own modules. Gemini settings (Stage 4) and the
-semantic-cache threshold (Stage 6) are read from ``.env``.
+as fixed constants in their own modules. Gemini settings (Stage 4), the
+semantic-cache threshold (Stage 6), and the evaluation cache mode (Stage 8) are
+read from ``.env``.
 """
 
 import logging
@@ -56,3 +57,24 @@ def _read_semantic_cache_threshold() -> float:
 
 
 SEMANTIC_CACHE_THRESHOLD = _read_semantic_cache_threshold()
+
+DEFAULT_CACHE_MODE = "context_aware"
+CACHE_MODES = ("off", "exact", "semantic", "context_aware")
+
+
+def _read_cache_mode() -> str:
+    """Read the cache variant used by the app or the evaluation harness."""
+    raw_value = os.getenv("CACHE_MODE", "").strip().lower()
+    if not raw_value:
+        return DEFAULT_CACHE_MODE
+    if raw_value not in CACHE_MODES:
+        logger.warning(
+            "CACHE_MODE=%r is not supported; using %s",
+            raw_value,
+            DEFAULT_CACHE_MODE,
+        )
+        return DEFAULT_CACHE_MODE
+    return raw_value
+
+
+CACHE_MODE = _read_cache_mode()

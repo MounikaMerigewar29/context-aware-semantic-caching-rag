@@ -4,7 +4,7 @@ A RAG-based document question-answering system that reuses answers to
 semantically similar questions **only when the document chunks supporting those
 answers are still current**.
 
-> **Project status: Stage 7 (Context-aware semantic cache) is complete.**
+> **Project status: Stage 8 (Evaluation and performance metrics) is complete.**
 > The application validates an uploaded PDF, extracts its text with pypdf,
 > splits each page into overlapping chunks, creates embeddings with Sentence
 > Transformers, stores document and chunk metadata in SQLite, adds the chunk
@@ -15,8 +15,10 @@ answers are still current**.
 > document chunks they depend on, and a cached answer is returned only when
 > those chunks are still unchanged. Documents can be listed, updated, or
 > deleted; only cache entries affected by changed or removed chunks are
-> invalidated. Duplicate PDF uploads are rejected by content hash. Evaluation
-> and the frontend are still planned.
+> invalidated. Duplicate PDF uploads are rejected by content hash. Four cache
+> variants (`off`, `exact`, `semantic`, `context_aware`) can be compared with
+> the evaluation harness, which writes actual request, correctness, latency,
+> token, and invalidation measurements. The frontend is still planned.
 
 ## 1. Problem
 
@@ -148,6 +150,14 @@ Stage 7: before every exact or semantic cache hit, and on document changes
                         -> remove document, chunks, file, FAISS vectors, and
                            only cache entries depending on its chunks
               <- JSON summary including invalidated_cache_entries
+
+Stage 8: evaluation harness -> evaluation/run_evaluation.py
+              -> isolate temporary uploads, SQLite, and FAISS per variant
+              -> run the same upload -> ask -> paraphrase -> update -> delete
+                 scenario for CACHE_MODE = off, exact, semantic, context_aware
+              -> record generation requests, cache hits, correctness,
+                 stale answers, latency, token usage, and invalidations
+              <- JSON report plus terminal summary
 ```
 
 ### Context-aware semantic caching flow (Stage 7)
@@ -196,8 +206,9 @@ User updates or deletes a document
 | Sentence Transformers (`sentence-transformers`) | Text embeddings for chunks and search queries | In use (Stage 3) |
 | FAISS (`faiss-cpu`) | Similarity search over chunk embeddings | In use (Stage 3) |
 | SQLite (Python `sqlite3`) | Document, chunk, cached-answer, question-embedding, and chunk-dependency data; later logs | In use (Stages 3-7: documents, chunks, exact_cache with embeddings, cache_dependencies) |
-| python-dotenv | Loads Gemini settings from the local `.env` file | In use (Stage 4) |
+| python-dotenv | Loads Gemini and cache settings from the local `.env` file | In use (Stages 4, 6, and 8) |
 | Google Gen AI SDK (`google-genai`) | Calls the Gemini API for grounded answer generation | In use (Stage 4) |
+| Python standard-library evaluation script | Runs the repeatable four-variant benchmark and writes JSON metrics | In use (Stage 8) |
 | HTML, CSS, JavaScript | Browser interface | Planned |
 
 Runtime dependencies are `fastapi`, `uvicorn[standard]`, `pypdf`,
@@ -206,14 +217,14 @@ other packages it needs), `faiss-cpu`, `python-dotenv`, and `google-genai`.
 Test-only dependencies are `pytest` and `httpx2`. The remaining technologies
 will be added when the stage that needs them is implemented.
 
-## 5. Current folder structure (Stage 7)
+## 5. Current folder structure (Stage 8)
 
 ```text
 MP2/
 ├── app/
 │   ├── __init__.py                 # Marks app/ as a Python package
 │   ├── main.py                     # FastAPI app, router registration, GET /health
-│   ├── config.py                   # Paths plus Gemini and cache settings from .env
+│   ├── config.py                   # Paths plus Gemini, threshold, and CACHE_MODE settings
 │   ├── database.py                 # SQLite for documents, chunks, cache, embeddings, dependencies
 │   ├── routes/
 │   │   ├── __init__.py             # Marks routes/ as a Python package
@@ -226,7 +237,12 @@ MP2/
 │       ├── embeddings.py           # Sentence Transformer model wrapper
 │       ├── indexing_service.py     # Indexes searches, updates, and removes chunks
 │       ├── vector_store.py         # FAISS add/search/remove/update persistence
-│       └── rag.py                  # Context-aware exact/semantic cache, retrieval, Gemini, sources
+│       └── rag.py                  # Mode-aware exact/semantic cache, validation, retrieval, Gemini
+├── evaluation/
+│   ├── __init__.py                 # Marks evaluation/ as a Python package
+│   ├── run_evaluation.py           # Stage 8 four-variant benchmark and JSON report writer
+│   ├── results.json                # Measured local-extractive benchmark report
+│   └── results-gemini.json         # Measured real Gemini benchmark report
 ├── tests/
 │   ├── __init__.py                 # Marks tests/ as a Python package
 │   ├── conftest.py                 # Isolates uploads, SQLite, and FAISS for every test
@@ -236,6 +252,7 @@ MP2/
 │   ├── test_database.py            # SQLite save, lookup, rollback, cascade delete, migrations
 │   ├── test_document_upload.py     # Stage 2 API tests for success and error cases
 │   ├── test_embeddings_and_similarity.py  # Real model and semantic search tests
+│   ├── test_evaluation.py          # Stage 8 cache modes and benchmark harness tests
 │   ├── test_exact_cache.py         # Stage 5 exact-match cache hit/miss behavior
 │   ├── test_semantic_cache.py      # Stage 6 similarity hits, threshold, fallbacks
 │   ├── test_indexing.py            # Upload -> chunks -> SQLite -> FAISS wiring
@@ -450,8 +467,9 @@ frontend/                      # Stage 9: index.html, styles.css, app.js
 
 Context-aware cache lookup, dependency validation, and selective invalidation
 live in `app/services/rag.py` and `app/database.py`; document update/delete
-routes live in `app/routes/documents.py`. The evaluation stage and the frontend
-are not part of the current stage.
+routes live in `app/routes/documents.py`; the Stage 8 evaluation harness lives
+in `evaluation/run_evaluation.py`. The frontend is not part of the current
+stage.
 
 ## 8. Stage 4: Basic RAG question answering
 
@@ -550,9 +568,9 @@ returned in a response.
 ### Test the question endpoint
 
 1. Make sure `.env` contains your real `GEMINI_API_KEY` and `GEMINI_MODEL`
-   (see section 12.3).
+   (see section 13.3).
 2. Start the server with `python -m uvicorn app.main:app`.
-3. Upload a PDF through Swagger UI or `curl.exe` (section 13).
+3. Upload a PDF through Swagger UI or `curl.exe` (section 14).
 4. Call the endpoint from PowerShell:
 
 ```powershell
@@ -980,12 +998,157 @@ when you intentionally want to reset everything.
   lock protects threads in one process, not multiple worker processes sharing
   the same files.
 
-## 12. Setup on Windows
+## 12. Stage 8: Evaluation and performance metrics
+
+Stage 8 adds a `CACHE_MODE` setting and the reproducible benchmark script
+`evaluation/run_evaluation.py`. The script runs the same synthetic scenario for
+all four system variants and writes actual measurements, including per-request
+details, to a JSON report. It never reads or writes the real `data/` folder.
+
+### 12.1 Cache variants
+
+`CACHE_MODE` in `.env` selects the variant; the default and recommended value
+for normal use is `context_aware`.
+
+| `CACHE_MODE` | Behavior |
+| --- | --- |
+| `off` | Normal RAG: no cache lookup and no cache writes. |
+| `exact` | Exact normalized question + `top_k` lookup only; no semantic lookup, no dependency tracking, no freshness validation. |
+| `semantic` | Exact + cosine-similarity lookup; no dependency tracking, no freshness validation. This matches the conventional Stage 6 baseline. |
+| `context_aware` | Exact + semantic lookup with source-chunk dependency validation and selective invalidation (Stages 7-8). |
+
+The `exact` and `semantic` variants intentionally do not save
+`cache_dependencies` rows, so they reproduce the conventional caches that can
+return stale answers after a document is updated or deleted. The evaluation
+script overrides `CACHE_MODE` for each run, so you do not need to edit `.env` to
+compare variants. Restart the server after changing `CACHE_MODE` for normal API
+use.
+
+### 12.2 Benchmark scenario and measurements
+
+Each variant gets a fresh temporary upload folder, SQLite database, and FAISS
+index. The harness uses the FastAPI test client (same routes and validation as
+the running app), real PDF extraction, the real Sentence Transformer embedding
+model, real SQLite, and real FAISS operations.
+
+The scenario uses a synthetic three-page college policy PDF and 11 requests per
+variant:
+
+1. Upload the initial PDF: attendance 75 percent, medical leave 10 days, library
+   three books.
+2. Ask the attendance question, repeat it exactly, and ask a paraphrase.
+3. Ask the leave question and the library question.
+4. Update the PDF to change only the attendance page to 80 percent; leave and
+   library pages stay byte-for-byte identical.
+5. Ask the attendance question and paraphrase again, then the leave and library
+   questions.
+6. Delete the document, then ask the attendance and leave questions again.
+
+The report records:
+
+- **Generation requests:** fresh answer generations that called the answerer.
+- **Cache hits / hit rate:** exact and semantic hits out of all asks.
+- **Stale answers / stale answer rate:** answers that still contain an outdated
+  fact from the old policy, or a policy fact after the document was deleted.
+- **Answer accuracy:** answers matching the current ground truth (updated
+  policy, unchanged facts, or the no-documents response).
+- **Latency:** mean, median, and p95 per request in milliseconds; optional
+  rate-limit sleep added by the harness is excluded.
+- **Invalidation counts:** entries invalidated by update/delete, unaffected
+  entries preserved after update, unnecessary invalidations (unaffected entries
+  lost), and entries remaining after delete.
+- **Tokens and cost:** token totals come from the answerer's usage metadata.
+  Local mode reports `null` tokens; Gemini mode reports actual token counts.
+  Estimated cost is only calculated if you pass optional price flags, so no
+  invented pricing is included.
+
+Run the reproducible local benchmark (deterministic extractive answerer, no API
+calls or API cost):
+
+```powershell
+python evaluation\run_evaluation.py
+```
+
+Run against the real Gemini API (uses `GEMINI_API_KEY` and `GEMINI_MODEL` from
+`.env`):
+
+```powershell
+python evaluation\run_evaluation.py --answerer gemini --min-request-interval 5
+```
+
+`--min-request-interval 5` spaces generation calls by at least five seconds,
+which keeps the 20-call run under the free-tier limit of 15 requests per
+minute. The wait is excluded from reported latency. Optional flags:
+
+```powershell
+python evaluation\run_evaluation.py --help
+```
+
+The local report is saved to `evaluation/results.json`; the real-API report is
+saved to `evaluation/results-gemini.json`. Both files in this repository were
+generated by the commands above on Windows 11 with Python 3.14.7,
+`SEMANTIC_CACHE_THRESHOLD=0.85`, `top_k=1`, and embedding model
+`sentence-transformers/all-MiniLM-L6-v2`. Latency values are from one run and
+will vary with hardware, network, and API load.
+
+### 12.3 Measured results
+
+Local deterministic answerer (`evaluation/results.json`):
+
+| Variant | Generations | Cache hits (rate) | Stale answers | Accuracy | Mean latency (ms) | Update invalidations | Delete invalidations |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `off` | 9 | 0 (0.0%) | 0 | 100.0% | 26.7 | 0 | 0 |
+| `exact` | 4 | 7 (63.6%) | 4 | 63.6% | 18.7 | 0 | 0 |
+| `semantic` | 3 | 8 (72.7%) | 4 | 63.6% | 26.4 | 0 | 0 |
+| `context_aware` | 4 | 5 (45.5%) | 0 | 100.0% | 36.0 | 1 | 3 |
+
+Real Gemini API (`evaluation/results-gemini.json`, model
+`gemini-3.5-flash-lite`):
+
+| Variant | Generations | Cache hits (rate) | Stale answers | Accuracy | Mean latency (ms) | Total tokens | Update invalidations | Delete invalidations |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `off` | 9 | 0 (0.0%) | 0 | 100.0% | 2358.7 | 1419 | 0 | 0 |
+| `exact` | 4 | 7 (63.6%) | 4 | 63.6% | 1408.5 | 625 | 0 | 0 |
+| `semantic` | 3 | 8 (72.7%) | 4 | 63.6% | 261.2 | 472 | 0 | 0 |
+| `context_aware` | 4 | 5 (45.5%) | 0 | 100.0% | 346.8 | 628 | 1 | 3 |
+
+What these measurements show:
+
+- Caching reduces generation requests: `semantic` uses 3 generations versus 9
+  for `off` in this scenario. `context_aware` uses 4 because it regenerates the
+  attendance answer after the policy changes.
+- The conventional `exact` and `semantic` variants return 4 stale answers
+  (36.4% of requests) after the update and delete, lowering accuracy to 63.6%.
+- `context_aware` returns 0 stale answers and 100% correct answers. Its cache
+  hit rate is lower than `semantic` (45.5% vs 72.7%) because it refuses to serve
+  outdated hits; that is the intended tradeoff.
+- On the update, `context_aware` invalidates 1 affected entry while preserving
+  both unaffected leave/library entries and invalidating 0 unrelated entries.
+  On delete, it invalidates all 3 remaining dependent entries and leaves 0
+  cached entries behind. The conventional variants cannot invalidate because
+  they have no dependency rows.
+- `context_aware` uses more tokens than `semantic` in this run (628 vs 472)
+  because it performs one additional generation after the document update.
+  Cost is left as `null` because no token price was supplied; pass
+  `--input-cost-per-million` and `--output-cost-per-million` to compute an
+  estimate with your chosen pricing.
+
+### 12.4 Limitations
+
+- The benchmark is a small controlled scenario (one synthetic PDF, one update,
+  one delete, 11 asks per variant), not a broad production workload.
+- Local mode uses a deterministic extractive answerer, so its latencies measure
+  cache/retrieval/embedding overhead without network or Gemini response time.
+- Real API latency and token counts vary between runs; the measured values above
+  are one actual run, not a fixed guarantee.
+- The evaluation does not test concurrent clients or multi-process servers.
+
+## 13. Setup on Windows
 
 The commands below are for **PowerShell**, run from the project root
 (`C:\MP2` in this workspace).
 
-### 12.1 Create and activate a virtual environment
+### 13.1 Create and activate a virtual environment
 
 ```powershell
 cd C:\MP2
@@ -1004,7 +1167,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 Command Prompt (cmd.exe) users can run `.venv\Scripts\activate.bat` instead of
 the activation line above.
 
-### 12.2 Install dependencies
+### 13.2 Install dependencies
 
 ```powershell
 python -m pip install --upgrade pip
@@ -1026,10 +1189,10 @@ The first upload or test run also downloads the embedding model (about 90 MB)
 into the Hugging Face cache; after that the model is loaded from the local
 cache.
 
-### 12.3 Create a local `.env` (required for question answering)
+### 13.3 Create a local `.env` (required for question answering)
 
-Stages 4-7 read the Gemini settings and semantic-cache threshold from
-`C:\MP2\.env`. Copy the template and edit it:
+Stages 4-8 read the Gemini settings, semantic-cache threshold, and cache mode
+from `C:\MP2\.env`. Copy the template and edit it:
 
 ```powershell
 Copy-Item .env.example .env
@@ -1042,6 +1205,7 @@ In `.env`, set your real key and a model available to your account:
 GEMINI_API_KEY=your_real_key_here
 GEMINI_MODEL=gemini-3.5-flash-lite
 SEMANTIC_CACHE_THRESHOLD=0.85
+CACHE_MODE=context_aware
 ```
 
 - No quotes or spaces around `=`.
@@ -1050,12 +1214,16 @@ SEMANTIC_CACHE_THRESHOLD=0.85
 - `.env` is ignored by Git; confirm with `git check-ignore -v .env`. Never
   commit, screenshot, or share it. `.env.example` stays a placeholder template.
 - `SEMANTIC_CACHE_THRESHOLD` is optional; if omitted or invalid, it falls back to
-  `0.85`. The other names in `.env.example` still document fixed constants in
-  code (upload folder, database path, index path, embedding model).
+  `0.85`.
+- `CACHE_MODE` is optional; valid values are `off`, `exact`, `semantic`, and
+  `context_aware`. It defaults to `context_aware`. Keep `context_aware` for
+  normal use; the evaluation script overrides it per variant.
+- The other names in `.env.example` still document fixed constants in code
+  (upload folder, database path, index path, embedding model).
 - Without a valid key and model, uploads and `/health` still work, but
   `/questions/ask` returns `503`.
 
-### 12.4 Run the application
+### 13.4 Run the application
 
 For normal use, run without the auto-reloader:
 
@@ -1079,7 +1247,7 @@ worker is starting; that comes from stopping the development reloader. For a
 clean run, and for demonstrations or interviews, use the command without
 `--reload`.
 
-### 12.5 Run the automated tests
+### 13.5 Run the automated tests
 
 ```powershell
 python -m pytest -v
@@ -1089,7 +1257,7 @@ The semantic similarity tests use the real Sentence Transformer model. If it
 is not in the local Hugging Face cache yet, the first run downloads it; allow
 a few minutes for that first run.
 
-## 13. Test PDF upload through Swagger UI
+## 14. Test PDF upload through Swagger UI
 
 1. Start the server with `python -m uvicorn app.main:app`.
 2. Open <http://127.0.0.1:8000/docs>.
@@ -1115,7 +1283,7 @@ curl.exe -X POST "http://127.0.0.1:8000/documents/upload" -F "file=@C:\path\to\p
 Do not use plain `curl` in PowerShell; it is an alias for a different command.
 Use `curl.exe` as shown.
 
-## 14. Test the health check
+## 15. Test the health check
 
 With the server running:
 
@@ -1135,11 +1303,11 @@ Expected response:
 {"status":"ok"}
 ```
 
-## 15. Automated tests
+## 16. Automated tests
 
 `tests/conftest.py` redirects `data/uploads/`, `data/app.db`, and
 `data/faiss.index` to a temporary folder for every test, so the real `data/`
-folder is never touched. The suite currently has **101 tests** and covers:
+folder is never touched. The suite currently has **112 tests** and covers:
 
 - `test_document_upload.py` (Stages 2 and 5): `GET /health`; valid multi-page
   PDF extraction, character count, preview, and saved bytes; UUID-based storage
@@ -1194,21 +1362,12 @@ folder is never touched. The suite currently has **101 tests** and covers:
   entries; legacy dependency-less cache rows are regenerated; update/delete
   `404`/duplicate/invalid-file errors are handled; a failed vector update rolls
   back database and cache changes and removes the new PDF file.
-
-## 16. Evaluation plan
-
-With the context-aware variant implemented through Stage 7, the evaluation
-stage will compare the four system variants using actual experiments:
-
-1. Normal RAG without caching.
-2. Exact-match caching.
-3. Conventional semantic caching based on similarity.
-4. Context-aware semantic caching.
-
-Planned measurements include LLM generation request count, cache hit rate,
-response latency, stale-answer rate, unnecessary invalidations, answer
-correctness, token usage, and estimated API cost. No performance numbers are
-claimed yet because none of these experiments has been run.
+- `test_evaluation.py` (Stage 8): `CACHE_MODE` parsing and safe fallback;
+  `off` never reads/writes cache; `exact` uses exact hits only and stores no
+  dependencies; `semantic` can return stale answers after document updates;
+  the full evaluation harness runs all four variants and reports the expected
+  request, stale-answer, invalidation, and unaffected-entry preservation counts;
+  invalid evaluation options are rejected.
 
 ## 17. Troubleshooting
 
@@ -1286,7 +1445,9 @@ console for the logged error (the key itself is never logged). Common causes:
 - An invalid or revoked API key; create a new key in Google AI Studio if needed.
 - A model name that is not available to your key; try `gemini-3.5-flash-lite`
   or another model marked Free Tier on the Gemini pricing page.
-- Free-tier rate limits reached; wait and try again later.
+- Free-tier rate limits reached; wait and try again later. For the Stage 8
+  evaluation run, use `--min-request-interval 5` to stay within the 15
+  requests/minute free-tier limit.
 
 ### `POST /questions/ask` returns `500` "The uploaded documents could not be searched"
 
@@ -1330,6 +1491,6 @@ endpoint.
 
 ### `ImportError` or `ModuleNotFoundError` for `faiss`, `sentence_transformers`, or `google.genai`
 
-Run the install command from section 12.2 using the project's virtual
+Run the install command from section 13.2 using the project's virtual
 environment, then confirm that VS Code / Pylance uses
 `C:\MP2\.venv\Scripts\python.exe` (see the Pylance section above).

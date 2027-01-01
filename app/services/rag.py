@@ -1,6 +1,7 @@
-"""Stages 4-7: grounded answers with context-aware exact and semantic caching.
+"""Stages 4-8: grounded answers with configurable exact, semantic, and
+context-aware caching.
 
-The flow for a question is:
+The flow for a question in the default ``context_aware`` mode is:
 1. Check the exact-match cache using the normalized question and top_k, and
    verify that every source chunk it depends on is still unchanged.
 2. On an exact miss or stale entry, embed the question once and compare it
@@ -10,6 +11,12 @@ The flow for a question is:
 4. Otherwise retrieve the most similar document chunks, ask Gemini using only
    those excerpts, and store the answer with its question embedding and the
    chunk dependencies that future cache hits must validate.
+
+Stage 8's ``config.CACHE_MODE`` selects the comparison variant:
+- ``off``: never read or write the cache (normal RAG).
+- ``exact``: only exact-question cache hits; no dependency tracking.
+- ``semantic``: exact and similarity cache hits; no dependency tracking.
+- ``context_aware``: exact and semantic hits with dependency validation.
 """
 
 import json
@@ -96,6 +103,17 @@ def _decode_cached_sources(sources_json: Any) -> list[Any] | None:
     return sources
 
 
+def _get_cache_mode() -> str:
+    """Return the active evaluation cache mode, falling back safely."""
+    mode = getattr(config, "CACHE_MODE", config.DEFAULT_CACHE_MODE)
+    if isinstance(mode, str):
+        mode = mode.strip().lower()
+    if mode not in config.CACHE_MODES:
+        logger.warning("Unsupported cache mode %r; using context_aware", mode)
+        return config.DEFAULT_CACHE_MODE
+    return mode
+
+
 def _cached_answer_is_current(normalized_question: str, top_k: int) -> bool:
     """Return True only when every saved source chunk still has the same hash.
 
@@ -129,6 +147,8 @@ def _cached_answer_is_current(normalized_question: str, top_k: int) -> bool:
 def _read_cached_answer(
     normalized_question: str,
     top_k: int,
+    *,
+    verify_dependencies: bool,
 ) -> dict[str, Any] | None:
     """Return a usable exact-match cached answer, or None on a cache miss."""
     try:
@@ -140,7 +160,10 @@ def _read_cached_answer(
     if entry is None:
         return None
 
-    if not _cached_answer_is_current(normalized_question, top_k):
+    if verify_dependencies and not _cached_answer_is_current(
+        normalized_question,
+        top_k,
+    ):
         return None
 
     sources = _decode_cached_sources(entry["sources_json"])
@@ -195,6 +218,8 @@ def _backfill_cached_embedding(entry: dict[str, Any]) -> np.ndarray | None:
 def _read_semantic_cached_answer(
     question_embedding: np.ndarray,
     top_k: int,
+    *,
+    verify_dependencies: bool,
 ) -> dict[str, Any] | None:
     """Return the best cached answer meeting the similarity threshold, if any."""
     try:
@@ -238,7 +263,10 @@ def _read_semantic_cached_answer(
         entry_top_k = entry.get("top_k")
         if not isinstance(normalized_question, str) or not isinstance(entry_top_k, int):
             continue
-        if not _cached_answer_is_current(normalized_question, entry_top_k):
+        if verify_dependencies and not _cached_answer_is_current(
+            normalized_question,
+            entry_top_k,
+        ):
             continue
         sources = _decode_cached_sources(entry["sources_json"])
         if sources is None:
@@ -427,15 +455,31 @@ def answer_question(
     question: str,
     top_k: int = DEFAULT_TOP_K,
 ) -> dict[str, Any]:
-    """Retrieve relevant chunks and ask Gemini for a grounded answer."""
+    """Retrieve relevant chunks and ask Gemini for a grounded answer.
+
+    Cache reads and writes follow ``config.CACHE_MODE`` so the evaluation
+    harness can compare no cache, exact cache, conventional semantic cache, and
+    context-aware semantic cache without changing the route.
+    """
     cleaned_question = (question or "").strip()
     if not cleaned_question:
         raise RagError(422, "The question must not be empty.")
     if top_k <= 0 or top_k > MAX_TOP_K:
         raise RagError(422, f"top_k must be between 1 and {MAX_TOP_K}.")
 
+    mode = _get_cache_mode()
+    verify_dependencies = mode == "context_aware"
+    use_exact_cache = mode in ("exact", "semantic", "context_aware")
+    use_semantic_cache = mode in ("semantic", "context_aware")
+
     normalized_question = normalize_question(cleaned_question)
-    cached = _read_cached_answer(normalized_question, top_k)
+    cached = None
+    if use_exact_cache:
+        cached = _read_cached_answer(
+            normalized_question,
+            top_k,
+            verify_dependencies=verify_dependencies,
+        )
     if cached is not None:
         return {
             "question": cleaned_question,
@@ -449,7 +493,13 @@ def answer_question(
         }
 
     question_embedding = _embed_question(cleaned_question)
-    semantic_cached = _read_semantic_cached_answer(question_embedding, top_k)
+    semantic_cached = None
+    if use_semantic_cache:
+        semantic_cached = _read_semantic_cached_answer(
+            question_embedding,
+            top_k,
+            verify_dependencies=verify_dependencies,
+        )
     if semantic_cached is not None:
         return {
             "question": cleaned_question,
@@ -515,15 +565,22 @@ def answer_question(
         }
         for chunk in chunks
     ]
-    _store_cached_answer(
-        normalized_question=normalized_question,
-        top_k=top_k,
-        question=cleaned_question,
-        answer=answer,
-        sources=sources,
-        model=model,
-        usage=usage,
-        question_embedding=question_embedding,
-        chunk_dependencies=chunk_dependencies,
-    )
+    if mode != "off":
+        # Conventional exact/semantic variants intentionally do not record
+        # dependencies, matching the pre-Stage-7 cache behavior used as the
+        # baseline in the Stage 8 evaluation.
+        stored_dependencies = (
+            chunk_dependencies if mode == "context_aware" else []
+        )
+        _store_cached_answer(
+            normalized_question=normalized_question,
+            top_k=top_k,
+            question=cleaned_question,
+            answer=answer,
+            sources=sources,
+            model=model,
+            usage=usage,
+            question_embedding=question_embedding,
+            chunk_dependencies=stored_dependencies,
+        )
     return result
