@@ -50,6 +50,7 @@ SCHEMA_STATEMENTS = (
         normalized_question TEXT NOT NULL,
         top_k INTEGER NOT NULL,
         question TEXT NOT NULL,
+        question_embedding BLOB,
         answer TEXT NOT NULL,
         sources_json TEXT NOT NULL,
         model TEXT NOT NULL,
@@ -59,6 +60,10 @@ SCHEMA_STATEMENTS = (
         created_at TEXT NOT NULL,
         PRIMARY KEY (normalized_question, top_k)
     )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_exact_cache_top_k
+    ON exact_cache (top_k)
     """,
 )
 
@@ -95,6 +100,18 @@ def initialize_database() -> None:
                 ON documents (file_hash)
                 """
             )
+
+            # Stage 5 exact-cache rows were created before Stage 6 stored
+            # question embeddings. Existing rows are kept and backfilled lazily
+            # by the semantic-cache lookup.
+            cache_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(exact_cache)")
+            }
+            if "question_embedding" not in cache_columns:
+                connection.execute(
+                    "ALTER TABLE exact_cache ADD COLUMN question_embedding BLOB"
+                )
 
 
 def save_document_with_chunks(
@@ -290,8 +307,9 @@ def get_exact_cache_entry(
     with closing(get_connection()) as connection:
         row = connection.execute(
             """
-            SELECT normalized_question, top_k, question, answer, sources_json,
-                   model, input_tokens, output_tokens, total_tokens, created_at
+            SELECT normalized_question, top_k, question, question_embedding,
+                   answer, sources_json, model, input_tokens, output_tokens,
+                   total_tokens, created_at
             FROM exact_cache
             WHERE normalized_question = ? AND top_k = ?
             """,
@@ -309,8 +327,9 @@ def save_exact_cache_entry(
     sources: list[dict[str, str | int | float]],
     model: str,
     usage: dict[str, int | None],
+    question_embedding: bytes | None = None,
 ) -> None:
-    """Insert or replace one exact-match cache entry."""
+    """Insert or replace one cached answer and its optional question embedding."""
     initialize_database()
 
     with closing(get_connection()) as connection:
@@ -318,15 +337,17 @@ def save_exact_cache_entry(
             connection.execute(
                 """
                 INSERT OR REPLACE INTO exact_cache (
-                    normalized_question, top_k, question, answer, sources_json,
-                    model, input_tokens, output_tokens, total_tokens, created_at
+                    normalized_question, top_k, question, question_embedding,
+                    answer, sources_json, model, input_tokens, output_tokens,
+                    total_tokens, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     normalized_question,
                     top_k,
                     question,
+                    question_embedding,
                     answer,
                     json.dumps(sources, ensure_ascii=False),
                     model,
@@ -335,4 +356,46 @@ def save_exact_cache_entry(
                     usage.get("total_tokens"),
                     datetime.now(timezone.utc).isoformat(),
                 ),
+            )
+
+
+def list_cache_entries_for_semantic_lookup(
+    top_k: int,
+) -> list[dict[str, str | int | float | bytes | None]]:
+    """Return cached answers for one top_k so their embeddings can be compared."""
+    initialize_database()
+
+    with closing(get_connection()) as connection:
+        rows = connection.execute(
+            """
+            SELECT normalized_question, top_k, question, question_embedding,
+                   answer, sources_json, model, input_tokens, output_tokens,
+                   total_tokens, created_at
+            FROM exact_cache
+            WHERE top_k = ?
+            ORDER BY created_at DESC, normalized_question ASC
+            """,
+            (top_k,),
+        ).fetchall()
+
+    return [dict(row) for row in rows]
+
+
+def set_exact_cache_embedding(
+    normalized_question: str,
+    top_k: int,
+    question_embedding: bytes,
+) -> None:
+    """Save an embedding for an older cache row created by Stage 5."""
+    initialize_database()
+
+    with closing(get_connection()) as connection:
+        with connection:
+            connection.execute(
+                """
+                UPDATE exact_cache
+                SET question_embedding = ?
+                WHERE normalized_question = ? AND top_k = ?
+                """,
+                (question_embedding, normalized_question, top_k),
             )

@@ -1,14 +1,17 @@
-"""Shared paths and Gemini settings loaded from the local ``.env`` file.
+"""Shared paths and settings loaded from the local ``.env`` file.
 
 The storage paths and embedding model still match the names in ``.env.example``
-as fixed constants in their own modules. Stage 4 reads the Gemini settings from
-``.env`` so the API key stays out of the source code and out of Git.
+as fixed constants in their own modules. Gemini settings (Stage 4) and the
+semantic-cache threshold (Stage 6) are read from ``.env``.
 """
 
+import logging
 import os
 from pathlib import Path
 
 from dotenv import load_dotenv
+
+logger = logging.getLogger(__name__)
 
 # __file__ is C:\MP2\app\config.py.
 # parents[0] is app and parents[1] is the project root (C:\MP2).
@@ -21,3 +24,35 @@ load_dotenv(PROJECT_ROOT / ".env")
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "").strip()
+
+DEFAULT_SEMANTIC_CACHE_THRESHOLD = 0.85
+
+
+def _read_semantic_cache_threshold() -> float:
+    """Read a cosine threshold between 0 and 1, falling back to 0.85."""
+    raw_value = os.getenv("SEMANTIC_CACHE_THRESHOLD", "").strip()
+    if not raw_value:
+        return DEFAULT_SEMANTIC_CACHE_THRESHOLD
+
+    try:
+        value = float(raw_value)
+    except ValueError:
+        logger.warning(
+            "SEMANTIC_CACHE_THRESHOLD=%r is not a number; using %.2f",
+            raw_value,
+            DEFAULT_SEMANTIC_CACHE_THRESHOLD,
+        )
+        return DEFAULT_SEMANTIC_CACHE_THRESHOLD
+
+    if not 0.0 <= value <= 1.0:
+        logger.warning(
+            "SEMANTIC_CACHE_THRESHOLD=%r must be between 0 and 1; using %.2f",
+            raw_value,
+            DEFAULT_SEMANTIC_CACHE_THRESHOLD,
+        )
+        return DEFAULT_SEMANTIC_CACHE_THRESHOLD
+
+    return value
+
+
+SEMANTIC_CACHE_THRESHOLD = _read_semantic_cache_threshold()

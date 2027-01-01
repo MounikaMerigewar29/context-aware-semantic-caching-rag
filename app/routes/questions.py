@@ -1,4 +1,6 @@
-"""HTTP route for Stage 4 question answering."""
+"""HTTP route for question answering with exact and semantic caching."""
+
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, field_validator
@@ -43,6 +45,8 @@ class AskResponse(BaseModel):
     model: str | None
     usage: TokenUsage | None
     cache_hit: bool
+    cache_hit_type: Literal["exact", "semantic"] | None = None
+    cache_similarity: float | None = None
 
 
 @router.post(

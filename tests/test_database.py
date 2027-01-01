@@ -194,3 +194,51 @@ def test_initialize_database_adds_file_hash_column_to_older_database(database_pa
     assert "file_hash" in columns
     assert row is not None
     assert row["file_hash"] is None
+
+
+def test_initialize_database_adds_question_embedding_to_stage_5_cache(database_path):
+    with closing(sqlite3.connect(database_path)) as connection:
+        connection.execute(
+            """
+            CREATE TABLE exact_cache (
+                normalized_question TEXT NOT NULL,
+                top_k INTEGER NOT NULL,
+                question TEXT NOT NULL,
+                answer TEXT NOT NULL,
+                sources_json TEXT NOT NULL,
+                model TEXT NOT NULL,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                total_tokens INTEGER,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (normalized_question, top_k)
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO exact_cache (
+                normalized_question, top_k, question, answer, sources_json,
+                model, input_tokens, output_tokens, total_tokens, created_at
+            )
+            VALUES (
+                'old question', 4, 'Old question', 'Old answer', '[]',
+                'old-model', 1, 2, 3, '2026-01-01T00:00:00+00:00'
+            )
+            """
+        )
+        connection.commit()
+
+    database.initialize_database()
+
+    with closing(database.get_connection()) as connection:
+        columns = {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(exact_cache)")
+        }
+    entry = database.get_exact_cache_entry("old question", 4)
+
+    assert "question_embedding" in columns
+    assert entry is not None
+    assert entry["answer"] == "Old answer"
+    assert entry["question_embedding"] is None

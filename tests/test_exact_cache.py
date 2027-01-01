@@ -92,6 +92,8 @@ def test_repeated_question_uses_exact_match_cache_without_retrieval_or_gemini(
     assert first.status_code == 200
     first_data = first.json()
     assert first_data["cache_hit"] is False
+    assert first_data["cache_hit_type"] is None
+    assert first_data["cache_similarity"] is None
     assert first_data["answer"] == "Grounded answer number 1 [Source 1]."
     assert len(fake_gemini) == 1
     embed_calls_after_first = len(fake_embedder)
@@ -104,6 +106,8 @@ def test_repeated_question_uses_exact_match_cache_without_retrieval_or_gemini(
     assert second.status_code == 200
     second_data = second.json()
     assert second_data["cache_hit"] is True
+    assert second_data["cache_hit_type"] == "exact"
+    assert second_data["cache_similarity"] is None
     assert second_data["question"] == "WHAT does   the policy say about attendance?"
     assert second_data["answer"] == first_data["answer"]
     assert second_data["sources"] == first_data["sources"]
@@ -126,9 +130,10 @@ def test_repeated_question_uses_exact_match_cache_without_retrieval_or_gemini(
     assert entry["output_tokens"] == 12
     assert entry["total_tokens"] == 132
     assert entry["created_at"]
+    assert entry["question_embedding"] is not None
 
 
-def test_exact_match_does_not_hit_for_punctuation_or_top_k_changes(
+def test_punctuation_change_uses_semantic_cache_but_top_k_change_misses(
     client, fake_embedder, fake_gemini
 ):
     assert upload_pdf(client, "college_policy.pdf", POLICY_PAGES).status_code == 201
@@ -141,22 +146,31 @@ def test_exact_match_does_not_hit_for_punctuation_or_top_k_changes(
 
     exact_again = client.post("/questions/ask", json={"question": question})
     assert exact_again.json()["cache_hit"] is True
+    assert exact_again.json()["cache_hit_type"] == "exact"
     assert len(fake_gemini) == 1
 
-    # Exact-match caching is intentionally not punctuation-insensitive.
+    # The exact key still differs, but the question is similar enough to hit
+    # the Stage 6 semantic cache.
     no_question_mark = client.post(
         "/questions/ask", json={"question": "How much attendance is required"}
     )
-    assert no_question_mark.json()["cache_hit"] is False
-    assert len(fake_gemini) == 2
+    no_question_mark_data = no_question_mark.json()
+    assert no_question_mark_data["cache_hit"] is True
+    assert no_question_mark_data["cache_hit_type"] == "semantic"
+    assert no_question_mark_data["cache_similarity"] == pytest.approx(1.0)
+    assert no_question_mark_data["answer"] == first.json()["answer"]
+    assert len(fake_gemini) == 1
 
     # A different top_k asks for a different amount of context, so it misses.
     different_top_k = client.post(
         "/questions/ask",
         json={"question": question, "top_k": 1},
     )
-    assert different_top_k.json()["cache_hit"] is False
-    assert len(fake_gemini) == 3
+    different_top_k_data = different_top_k.json()
+    assert different_top_k_data["cache_hit"] is False
+    assert different_top_k_data["cache_hit_type"] is None
+    assert different_top_k_data["cache_similarity"] is None
+    assert len(fake_gemini) == 2
 
 
 def test_no_context_answer_is_not_cached_so_new_uploads_can_be_searched(
@@ -168,6 +182,7 @@ def test_no_context_answer_is_not_cached_so_new_uploads_can_be_searched(
     assert before_upload.status_code == 200
     before_data = before_upload.json()
     assert before_data["cache_hit"] is False
+    assert before_data["cache_hit_type"] is None
     assert before_data["answer"] == rag.NO_CONTEXT_ANSWER
     assert before_data["sources"] == []
     assert len(fake_gemini) == 0

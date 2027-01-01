@@ -231,6 +231,8 @@ def test_ask_without_indexed_documents_returns_message_without_gemini(
         "model": None,
         "usage": None,
         "cache_hit": False,
+        "cache_hit_type": None,
+        "cache_similarity": None,
     }
 
 
@@ -310,7 +312,7 @@ def test_ask_returns_500_when_document_retrieval_fails(
     upload = upload_pdf(client, "college_policy.pdf", POLICY_PAGES)
     assert upload.status_code == 201
 
-    def failing_search(query, top_k=5):
+    def failing_search(query, top_k=5, query_embedding=None):
         raise indexing_service.IndexingError("simulated retrieval failure")
 
     monkeypatch.setattr(indexing_service, "search_similar_chunks", failing_search)

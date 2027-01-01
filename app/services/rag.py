@@ -1,18 +1,23 @@
-"""Stage 4: retrieve document chunks and generate a grounded answer with Gemini.
+"""Stages 4-6: answer questions from documents, with exact and semantic caching.
 
-The basic RAG flow is:
-1. Embed the question and retrieve the most similar document chunks.
-2. Put those chunks into a prompt with numbered [Source N] labels.
-3. Ask Gemini to answer using only those excerpts.
-4. Return the answer together with the source details for the chunks sent.
+The flow for a question is:
+1. Check the exact-match cache using the normalized question and top_k.
+2. On an exact miss, embed the question once and compare it with cached
+   questions that used the same top_k (cosine similarity).
+3. If the best similarity is at least SEMANTIC_CACHE_THRESHOLD, return that
+   cached answer.
+4. Otherwise retrieve the most similar document chunks, ask Gemini using only
+   those excerpts, and store the answer together with the question embedding.
 """
 
 import json
 import logging
 from typing import Any
 
+import numpy as np
+
 from app import config, database
-from app.services import indexing_service
+from app.services import embeddings, indexing_service
 from app.services.indexing_service import IndexingError
 
 logger = logging.getLogger(__name__)
@@ -47,11 +52,53 @@ def normalize_question(question: str) -> str:
     return " ".join(question.strip().lower().split())
 
 
+def _embedding_to_bytes(embedding: np.ndarray) -> bytes:
+    """Serialize a 1-D float32 embedding for SQLite's BLOB column."""
+    return np.asarray(embedding, dtype=np.float32).reshape(-1).tobytes()
+
+
+def _embedding_from_bytes(value: Any) -> np.ndarray | None:
+    """Read a stored embedding, or return None when the bytes are unusable."""
+    if not isinstance(value, (bytes, bytearray, memoryview)):
+        return None
+    try:
+        return np.frombuffer(value, dtype=np.float32).copy()
+    except (TypeError, ValueError):
+        return None
+
+
+def _cosine_similarity(first: np.ndarray, second: np.ndarray) -> float | None:
+    """Return cosine similarity for two same-sized vectors, or None if invalid."""
+    if first.shape != second.shape or first.size == 0:
+        return None
+    if not np.all(np.isfinite(first)) or not np.all(np.isfinite(second)):
+        return None
+
+    first_norm = float(np.linalg.norm(first))
+    second_norm = float(np.linalg.norm(second))
+    if first_norm == 0.0 or second_norm == 0.0:
+        return None
+    return float(np.dot(first, second) / (first_norm * second_norm))
+
+
+def _decode_cached_sources(sources_json: Any) -> list[Any] | None:
+    """Decode the sources saved in SQLite, returning None if they are broken."""
+    try:
+        sources = json.loads(sources_json)
+    except (TypeError, ValueError):
+        logger.exception("Cached sources could not be read")
+        return None
+    if not isinstance(sources, list):
+        logger.error("Cached sources are not a list")
+        return None
+    return sources
+
+
 def _read_cached_answer(
     normalized_question: str,
     top_k: int,
 ) -> dict[str, Any] | None:
-    """Return a usable cached answer, or None when the cache cannot be used."""
+    """Return a usable exact-match cached answer, or None on a cache miss."""
     try:
         entry = database.get_exact_cache_entry(normalized_question, top_k)
     except Exception:
@@ -61,14 +108,8 @@ def _read_cached_answer(
     if entry is None:
         return None
 
-    try:
-        sources = json.loads(entry["sources_json"])
-    except (TypeError, ValueError):
-        logger.exception("Cached sources could not be read")
-        return None
-
-    if not isinstance(sources, list):
-        logger.error("Cached sources are not a list")
+    sources = _decode_cached_sources(entry["sources_json"])
+    if sources is None:
         return None
 
     return {
@@ -83,6 +124,117 @@ def _read_cached_answer(
     }
 
 
+def _backfill_cached_embedding(entry: dict[str, Any]) -> np.ndarray | None:
+    """Embed an older Stage 5 cache question that has no saved embedding yet."""
+    question = entry.get("question")
+    normalized_question = entry.get("normalized_question")
+    top_k = entry.get("top_k")
+    if (
+        not isinstance(question, str)
+        or not question.strip()
+        or not isinstance(normalized_question, str)
+        or not isinstance(top_k, int)
+    ):
+        return None
+
+    try:
+        embedding = embeddings.embed_query(question.strip())
+        vector = np.asarray(embedding, dtype=np.float32).reshape(-1)
+    except Exception:
+        logger.exception("Could not embed an older cached question")
+        return None
+    if vector.size == 0:
+        return None
+
+    try:
+        database.set_exact_cache_embedding(
+            normalized_question,
+            top_k,
+            _embedding_to_bytes(vector),
+        )
+    except Exception:
+        logger.exception("Could not save the embedding for an older cached question")
+    return vector
+
+
+def _read_semantic_cached_answer(
+    question_embedding: np.ndarray,
+    top_k: int,
+) -> dict[str, Any] | None:
+    """Return the best cached answer meeting the similarity threshold, if any."""
+    try:
+        entries = database.list_cache_entries_for_semantic_lookup(top_k)
+    except Exception:
+        logger.exception("Semantic cache lookup failed")
+        return None
+    if not entries:
+        return None
+
+    query_vector = np.asarray(question_embedding, dtype=np.float32).reshape(-1)
+    scored_entries: list[tuple[float, dict[str, Any]]] = []
+
+    for entry in entries:
+        raw_embedding = entry.get("question_embedding")
+        if raw_embedding is None:
+            stored_embedding = _backfill_cached_embedding(entry)
+        else:
+            stored_embedding = _embedding_from_bytes(raw_embedding)
+            if stored_embedding is None:
+                logger.error("A cached question embedding is invalid")
+        if stored_embedding is None:
+            continue
+
+        score = _cosine_similarity(query_vector, stored_embedding)
+        if score is None:
+            logger.warning(
+                "Skipped cached question %r because its embedding is incompatible",
+                entry.get("normalized_question"),
+            )
+            continue
+        scored_entries.append((score, entry))
+
+    scored_entries.sort(key=lambda item: item[0], reverse=True)
+    threshold = float(config.SEMANTIC_CACHE_THRESHOLD)
+
+    for score, entry in scored_entries:
+        if score < threshold:
+            break
+        sources = _decode_cached_sources(entry["sources_json"])
+        if sources is None:
+            continue
+        return {
+            "answer": entry["answer"],
+            "sources": sources,
+            "model": entry["model"],
+            "usage": {
+                "input_tokens": entry["input_tokens"],
+                "output_tokens": entry["output_tokens"],
+                "total_tokens": entry["total_tokens"],
+            },
+            "similarity": score,
+        }
+    return None
+
+
+def _embed_question(question: str) -> np.ndarray:
+    """Embed a cleaned question once for semantic lookup and retrieval."""
+    try:
+        embedding = embeddings.embed_query(question)
+        vector = np.asarray(embedding, dtype=np.float32).reshape(-1)
+    except Exception as exc:
+        logger.exception("Question embedding failed")
+        raise RagError(
+            500,
+            "The uploaded documents could not be searched. Please try again.",
+        ) from exc
+    if vector.size == 0:
+        raise RagError(
+            500,
+            "The uploaded documents could not be searched. Please try again.",
+        )
+    return vector
+
+
 def _store_cached_answer(
     normalized_question: str,
     top_k: int,
@@ -91,9 +243,15 @@ def _store_cached_answer(
     sources: list[dict[str, str | int | float]],
     model: str,
     usage: dict[str, int | None],
+    question_embedding: np.ndarray | None,
 ) -> None:
-    """Save an answer for later exact-match questions; failures are only logged."""
+    """Save a fresh answer and its question embedding; failures are only logged."""
     try:
+        embedding_bytes = (
+            _embedding_to_bytes(question_embedding)
+            if question_embedding is not None
+            else None
+        )
         database.save_exact_cache_entry(
             normalized_question=normalized_question,
             top_k=top_k,
@@ -102,14 +260,26 @@ def _store_cached_answer(
             sources=sources,
             model=model,
             usage=usage,
+            question_embedding=embedding_bytes,
         )
     except Exception:
-        logger.exception("Saving exact cache entry failed")
+        logger.exception("Saving cache entry failed")
 
 
-def _retrieve_chunks(question: str, top_k: int) -> list[dict[str, str | int | float]]:
+def _retrieve_chunks(
+    question: str,
+    top_k: int,
+    query_embedding: np.ndarray | None = None,
+) -> list[dict[str, str | int | float]]:
     try:
-        results = indexing_service.search_similar_chunks(question, top_k=top_k)
+        if query_embedding is None:
+            results = indexing_service.search_similar_chunks(question, top_k=top_k)
+        else:
+            results = indexing_service.search_similar_chunks(
+                question,
+                top_k=top_k,
+                query_embedding=query_embedding,
+            )
     except IndexingError as exc:
         logger.exception("Document retrieval failed")
         raise RagError(
@@ -231,9 +401,29 @@ def answer_question(
             "model": cached["model"],
             "usage": cached["usage"],
             "cache_hit": True,
+            "cache_hit_type": "exact",
+            "cache_similarity": None,
         }
 
-    chunks = _retrieve_chunks(cleaned_question, top_k)
+    question_embedding = _embed_question(cleaned_question)
+    semantic_cached = _read_semantic_cached_answer(question_embedding, top_k)
+    if semantic_cached is not None:
+        return {
+            "question": cleaned_question,
+            "answer": semantic_cached["answer"],
+            "sources": semantic_cached["sources"],
+            "model": semantic_cached["model"],
+            "usage": semantic_cached["usage"],
+            "cache_hit": True,
+            "cache_hit_type": "semantic",
+            "cache_similarity": semantic_cached["similarity"],
+        }
+
+    chunks = _retrieve_chunks(
+        cleaned_question,
+        top_k,
+        query_embedding=question_embedding,
+    )
 
     if not chunks:
         # Do not cache this message: after a PDF is uploaded, the same question
@@ -245,6 +435,8 @@ def answer_question(
             "model": None,
             "usage": None,
             "cache_hit": False,
+            "cache_hit_type": None,
+            "cache_similarity": None,
         }
 
     prompt = build_prompt(cleaned_question, chunks)
@@ -270,6 +462,8 @@ def answer_question(
         "model": model,
         "usage": usage,
         "cache_hit": False,
+        "cache_hit_type": None,
+        "cache_similarity": None,
     }
     _store_cached_answer(
         normalized_question=normalized_question,
@@ -279,5 +473,6 @@ def answer_question(
         sources=sources,
         model=model,
         usage=usage,
+        question_embedding=question_embedding,
     )
     return result

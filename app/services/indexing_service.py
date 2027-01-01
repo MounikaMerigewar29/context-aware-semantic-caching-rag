@@ -13,6 +13,8 @@ their text and metadata from SQLite.
 import logging
 from datetime import datetime, timezone
 
+import numpy as np
+
 from app import database
 from app.services import chunking, embeddings, vector_store
 
@@ -93,23 +95,34 @@ def index_document(
 def search_similar_chunks(
     query: str,
     top_k: int = 5,
+    query_embedding: np.ndarray | None = None,
 ) -> list[dict[str, str | int | float]]:
     """Return the chunks most semantically similar to ``query``, best first.
 
     Each result contains the chunk's text, page number, document ID, original
     filename, content hash, and its cosine similarity score to the query.
-    Raises ValueError for an empty query or a non-positive ``top_k``.
+    Pass ``query_embedding`` to reuse a vector that was already computed (for
+    example during the semantic-cache lookup). Raises ValueError for an empty
+    query or a non-positive ``top_k``.
     """
     if not query or not query.strip():
         raise ValueError("query must not be empty.")
     if top_k <= 0:
         raise ValueError("top_k must be a positive integer.")
 
-    try:
-        query_embedding = embeddings.embed_query(query.strip())
-    except Exception as exc:
-        logger.exception("Query embedding failed")
-        raise IndexingError("The query could not be converted into an embedding.") from exc
+    if query_embedding is None:
+        try:
+            query_embedding = embeddings.embed_query(query.strip())
+        except Exception as exc:
+            logger.exception("Query embedding failed")
+            raise IndexingError("The query could not be converted into an embedding.") from exc
+    else:
+        try:
+            query_embedding = np.asarray(query_embedding, dtype=np.float32).reshape(-1)
+        except Exception as exc:
+            raise IndexingError("The query embedding is invalid.") from exc
+        if query_embedding.size == 0:
+            raise IndexingError("The query embedding is invalid.")
 
     try:
         matches = vector_store.search_embeddings(query_embedding, top_k)

@@ -1,8 +1,9 @@
 """FastAPI application entry point.
 
-Stages 1-5 provide the health check, PDF upload/extraction, document indexing,
-basic RAG question answering, and an exact-match answer cache. Semantic caching
-and invalidation will be added in later stages.
+Stages 1-6 provide the health check, PDF upload/extraction, document indexing,
+basic RAG question answering, an exact-match answer cache, and a conventional
+semantic cache based on question similarity. Context-aware invalidation will be
+added in a later stage.
 """
 
 from fastapi import FastAPI
@@ -15,7 +16,7 @@ app = FastAPI(
         "A document question-answering API that will reuse valid cached "
         "answers and invalidate answers when their source chunks change."
     ),
-    version="0.4.0",
+    version="0.6.0",
 )
 
 # Attach the document routes (POST /documents/upload) and question route
