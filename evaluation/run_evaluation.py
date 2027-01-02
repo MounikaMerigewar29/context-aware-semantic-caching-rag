@@ -551,6 +551,14 @@ def print_summary(report: dict) -> None:
     )
 
 
+def default_output_path(answerer: str) -> Path:
+    """Return the default report path for the selected answerer."""
+    filename = (
+        "results-gemini.json" if answerer == "gemini" else "results.json"
+    )
+    return PROJECT_ROOT / "evaluation" / filename
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -589,10 +597,14 @@ def main() -> int:
     parser.add_argument(
         "--output",
         type=Path,
-        default=PROJECT_ROOT / "evaluation" / "results.json",
-        help="Where to write the JSON report.",
+        default=None,
+        help=(
+            "Where to write the JSON report (default: evaluation/results.json "
+            "for local, evaluation/results-gemini.json for gemini)."
+        ),
     )
     args = parser.parse_args()
+    output_path = args.output or default_output_path(args.answerer)
 
     try:
         report = run_evaluation(
@@ -606,13 +618,13 @@ def main() -> int:
         print(f"Evaluation failed: {exc}", file=sys.stderr)
         return 1
 
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(
         json.dumps(report, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
     print_summary(report)
-    print(f"JSON report written to {args.output}")
+    print(f"JSON report written to {output_path}")
     return 0
 
 

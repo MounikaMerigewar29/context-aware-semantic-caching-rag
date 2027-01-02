@@ -7,7 +7,7 @@ import pytest
 
 from app import config, database
 from app.services import embeddings, rag
-from evaluation.run_evaluation import run_evaluation
+from evaluation.run_evaluation import default_output_path, run_evaluation
 from tests.helpers import build_pdf
 
 KEYWORDS = ("attendance", "leave", "library")
@@ -236,3 +236,10 @@ def test_run_evaluation_rejects_invalid_options():
         run_evaluation(answerer="local", min_request_interval=-0.1)
     with pytest.raises(ValueError):
         run_evaluation(answerer="local", input_cost_per_million=-1)
+
+
+def test_default_output_path_does_not_overwrite_local_report_for_gemini():
+    assert default_output_path("local").name == "results.json"
+    assert default_output_path("gemini").name == "results-gemini.json"
+    assert default_output_path("local").parent.name == "evaluation"
+    assert default_output_path("gemini").parent.name == "evaluation"
